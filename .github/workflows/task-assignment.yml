@@ -10,18 +10,27 @@ permissions:
   contents: read
   issues: write
 
-concurrency:
-  group: task-assignment
-  cancel-in-progress: false
-
 jobs:
   handle-command:
     name: Handle assignment command
-    if: github.event_name == 'issue_comment'
+    if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && (contains(github.event.comment.body, '/assign') || contains(github.event.comment.body, '/confirm'))
+    concurrency:
+      group: task-assignment
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+        if: contains(github.event.comment.body, '/confirm')
+        with:
+          persist-credentials: false
+      - name: Calculate recommended date
+        if: contains(github.event.comment.body, '/confirm')
+        id: recommendation
+        run: python3 -B weekly-status/scripts/task_progress.py recommended-date >> "$GITHUB_OUTPUT"
       - name: Process command
         uses: actions/github-script@v7
+        env:
+          RECOMMENDED_DATE: ${{ steps.recommendation.outputs.date }}
         with:
           script: |
             const issue = context.payload.issue;
@@ -91,7 +100,7 @@ jobs:
               return;
             }
             if (argument) {
-              await reply('确认认领不需要参数，请直接评论 `/confirm`。任务不设截止时间。');
+              await reply('请直接评论 `/confirm`。机器人会按预估工作日计算推荐截止日期。');
               return;
             }
             if (!pendingClaimant) {
@@ -133,13 +142,18 @@ jobs:
 
             await reply(
               `${resolvedMarker}\n认领已确认：@${pendingClaimant} 现为该任务的执行人。\n\n` +
-              '任务不设截止时间；预估天数仅用于衡量任务量和计算任务完成积分。' +
-              '请静下心来，在学习、理解和实验的过程中逐步编写，把内容质量放在首位，不必过分追求进度。'
+              (process.env.RECOMMENDED_DATE
+                ? `推荐截止日期为 **${process.env.RECOMMENDED_DATE}**（北京时间），从确认次日起按预估工作日推算。该日期仅供安排，可自行调整交付节奏。`
+                : '此任务缺少可用于推算推荐截止日期的有效预估天数，可按实际进度安排交付。') +
+              '\n\n每周日请在本 Issue 下以 `/progress` 开头写一条进度，例如 `/progress 已完成初稿，正在验证实验。` 周日 19:00（北京时间）开始检查。'
             );
 
   remind-publisher:
     name: Remind task publishers
     if: github.event_name == 'schedule'
+    concurrency:
+      group: task-assignment
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Remind pending confirmations

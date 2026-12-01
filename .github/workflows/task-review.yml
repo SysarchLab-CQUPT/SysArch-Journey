@@ -10,14 +10,13 @@ permissions:
   contents: read
   issues: write
 
-concurrency:
-  group: task-review-${{ github.event.issue.number }}
-  cancel-in-progress: false
-
 jobs:
   handle-review:
     name: Handle review command
-    if: github.event_name == 'issue_comment'
+    if: github.event_name == 'issue_comment' && (contains(github.event.comment.body, '/complete') || contains(github.event.comment.body, 'LGTM'))
+    concurrency:
+      group: task-review-${{ github.event.issue.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Process review
@@ -146,6 +145,9 @@ jobs:
   guard-close:
     name: Guard premature closure
     if: github.event_name == 'issues'
+    concurrency:
+      group: task-review-${{ github.event.issue.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Reopen unapproved task

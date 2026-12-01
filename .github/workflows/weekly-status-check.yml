@@ -8,12 +8,16 @@ on:
       - 'chapters/**'
       - '.github/ISSUE_TEMPLATE/task_request.yml'
       - '.github/workflows/weekly-status*.yml'
+      - '.github/workflows/task-assignment.yml'
+      - '.github/workflows/task-progress.yml'
   pull_request:
     paths:
       - 'weekly-status/**'
       - 'chapters/**'
       - '.github/ISSUE_TEMPLATE/task_request.yml'
       - '.github/workflows/weekly-status*.yml'
+      - '.github/workflows/task-assignment.yml'
+      - '.github/workflows/task-progress.yml'
 
 permissions:
   contents: read

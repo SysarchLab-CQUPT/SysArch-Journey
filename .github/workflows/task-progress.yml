@@ -1,0 +1,27 @@
+name: Task Progress
+
+on:
+  schedule:
+    # 周日 11:00 UTC 即北京时间 19:00。短轮询用于补偿调度延迟，提醒间隔由脚本控制。
+    - cron: '*/5 * * * *'
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+concurrency:
+  group: task-progress
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check progress and mention assignees
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B weekly-status/scripts/task_progress.py remind

@@ -36,11 +36,15 @@ class GitHubClient:
     def __init__(self, token):
         self.token = token
 
-    def _request(self, url):
+    def _request(self, url, method="GET", payload=None):
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "weekly-status-report"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
-        request = Request(url, headers=headers)
+        data = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload).encode("utf-8")
+        request = Request(url, headers=headers, method=method, data=data)
         try:
             with urlopen(request, timeout=30) as response:
                 return json.loads(response.read().decode("utf-8")), response.headers.get("Link", "")
@@ -598,7 +602,7 @@ def build_score_report(issues, comments_by_issue, start, end, repo="owner/repo",
         "统计截至北京时间 %s 00:00（不含）。\n\n"
         "积分规则：\n"
         "1. 任务完成积分＝Issue 表单中填写的“预估天数”；多人共同认领时平均分配。"
-        "预估天数仅用于衡量任务量，不代表完成期限或进度要求。"
+        "认领时给出的推荐截止日期仅供安排，积分按原始预估天数计算。"
         "周报中的“完成用时”仍记录实际用时，不用于本项积分。\n"
         "2. 单独评论 `LGTM` 记 %s 天；`LGTM` 后附至少 %d 个文字或数字的修改建议记 %s 天。"
         "同一人对同一任务只取最高档，不重复计分。\n"
@@ -696,7 +700,7 @@ def build_report(issues, comments_by_issue, start, end, repo="owner/repo", modul
     header = ("# 周报：%s\n\n"
               "统计区间：北京时间 %s 00:00（含）至 %s 00:00（不含）。\n\n"
               "完成用时（天）＝ 从认领确认（没有认领记录时从创建）到任务关闭的自然日天数，未关闭的任务显示 `-`。"
-              "实际用时仅作记录，不用于评价写作进度。任务不设截止时间，请在学习过程中逐步编写。\n" % (
+              "实际用时仅作记录，不用于评价写作进度。认领时的推荐截止日期仅供安排。\n" % (
                   start.date().isoformat(), start.date().isoformat(), end.date().isoformat()))
     return header + "\n" + module_table + "\n\n" + "\n\n".join(person_sections)
 
