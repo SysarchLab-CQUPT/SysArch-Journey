@@ -1,5 +1,5 @@
 \section{硬件描述语言 Chisel（选学）}
-\label{sec:02-digital-logic-06}
+\label{sec:02-digital-logic-07}
 
 在\cref{sec:02-digital-logic-04}中，我们用 Verilog 描述模块、导线和寄存器。假如现在要做一组不同位宽的计数器，或者把同一种运算单元复制成多条通路，能不能像写软件一样，用参数、函数和循环来组织这些电路？Chisel 就是这样一种工具：它把硬件构造能力嵌入 Scala，让我们先写一个\textbf{电路生成器}，再由生成器输出 RTL。
 
@@ -56,10 +56,10 @@ sbt --version
 
 \subsection{工程结构}
 
-本节工程放在本章的 \texttt{code/06-chisel/} 中。其核心结构是：
+本节工程放在本章的 \texttt{code/07-chisel/} 中。其核心结构是：
 
 \begin{lstlisting}[language={},numbers=none]
-code/06-chisel/
+code/07-chisel/
   build.sbt
   project/
     build.properties
@@ -73,7 +73,7 @@ code/06-chisel/
 
 \texttt{src/main/scala/} 存放设计与生成入口，\texttt{src/test/scala/} 存放测试。\texttt{build.sbt} 定义编译和测试所需的依赖，\texttt{project/build.properties} 固定构建工具版本。设计、构建配置和测试共同构成可复现、可验收的工程。sbt 的目录约定见官方文档\citep{c02-sbt-guide}。
 
-\CodeListing[Scala]{code/06-chisel/build.sbt}{教学工程的构建定义}
+\CodeListing[Scala]{code/07-chisel/build.sbt}{教学工程的构建定义}
 
 这里的 \texttt{libraryDependencies} 是生成器和测试所依赖的软件库，不是要例化的硬件模块。\texttt{\%\%} 会将 Scala 二进制版本加入依赖名称；插件使用 \texttt{CrossVersion.full}，还要匹配 Scala 完整版本。只改其中一个版本，可能导致找不到插件，或在运行时出现方法不匹配。
 
@@ -144,7 +144,7 @@ q, & \text{其他情况}.
 接口只有一个使能输入和一个计数输出；\texttt{Module} 提供隐式时钟与复位。实现如下：
 
 \Needspace{24\baselineskip}
-\CodeListing[Scala]{code/06-chisel/src/main/scala/EnabledCounter.scala}{带使能的参数化计数器}
+\CodeListing[Scala]{code/07-chisel/src/main/scala/EnabledCounter.scala}{带使能的参数化计数器}
 
 逐句把它翻译回电路：
 
@@ -164,7 +164,7 @@ q, & \text{其他情况}.
 
 \begin{lstlisting}[language=bash,numbers=none]
 mkdir -p build
-cp -R chapters/02-digital-logic/code/06-chisel build/chisel-lab
+cp -R chapters/02-digital-logic/code/07-chisel build/chisel-lab
 cd build/chisel-lab
 sbt compile
 \end{lstlisting}
@@ -179,7 +179,7 @@ sbt 'show scalaVersion'
 
 生成 RTL 时，需要实例化顶层模块并指定输出目录。本节采用 Chisel 6.1.0 的 \texttt{circt.stage.ChiselStage.emitSystemVerilogFile}\citep{c02-chisel-stage}：
 
-\CodeListing[Scala]{code/06-chisel/src/main/scala/EmitCounter.scala}{4 位计数器的生成入口}
+\CodeListing[Scala]{code/07-chisel/src/main/scala/EmitCounter.scala}{4 位计数器的生成入口}
 
 在刚才的实验工作目录运行：
 
@@ -195,7 +195,7 @@ sbt 'runMain EmitCounter --target-dir generated'
 
 自检测试通过输入激励和断言判断电路是否符合预期。测试不仅要覆盖正常计数，还应检查复位、暂停和回绕等边界行为。下面使用三种参数，分别检查 1 位、4 位和 8 位计数器：
 
-\CodeListing[Scala]{code/06-chisel/src/test/scala/EnabledCounterSpec.scala}{计数器的自检测试}
+\CodeListing[Scala]{code/07-chisel/src/test/scala/EnabledCounterSpec.scala}{计数器的自检测试}
 
 测试中的 \texttt{poke} 驱动输入，\texttt{clock.step()} 推进时钟，\texttt{expect} 将实际输出与预期值比较。\texttt{model} 是运行在电脑上的 Scala 参考模型，不是另一份要综合的计数器。每次更新模型后，都要在对应时钟沿之后检查输出；如果把检查放到时钟沿之前，比较的还是旧状态。
 

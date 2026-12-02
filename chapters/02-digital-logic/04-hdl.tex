@@ -34,7 +34,7 @@ Verilog 描述的是\textbf{一块电路}。你写下的每一句，都是在画
 
 这也是为什么，同一段逻辑既可以用 \texttt{assign} 写，也可以用 \texttt{always} 写——它们只是两种“描述同一块电路”的笔法，综合出来的东西可能一模一样。后面我们会反复回到这个念头。
 
-\KeyPoint{本节只讲“能变成电路”的那部分语法}{Verilog 里还有不少语法是写给仿真器看的：\texttt{\$display} 打印、延时 \texttt{\#10}、\texttt{initial} 块里的测试代码……它们不会综合成任何硬件。本节只用可综合的写法；仿真与时序激励留到\cref{sec:02-digital-logic-05}再讲。综合工具的行为细节，见 AMD 的《Vivado Design Suite User Guide: Synthesis》（UG901）\citep{vivado-ug901}，原文地址 \url{https://docs.amd.com/v/u/en-US/ug901-vivado-synthesis}。}
+\KeyPoint{本节只讲“能变成电路”的那部分语法}{Verilog 里还有不少语法是写给仿真器看的：\texttt{\$display} 打印、延时 \texttt{\#10}、\texttt{initial} 块里的测试代码……它们不会综合成任何硬件。本节只用可综合的写法；仿真与时序激励留到\cref{sec:02-digital-logic-06}再讲。综合工具的行为细节，见 AMD 的《Vivado Design Suite User Guide: Synthesis》（UG901）\citep{vivado-ug901}，原文地址 \url{https://docs.amd.com/v/u/en-US/ug901-vivado-synthesis}。}
 
 \subsection{模块：Verilog 的“元件”}
 
@@ -551,7 +551,7 @@ Sources 面板上的 \textbf{+} 号和 Flow Navigator 里的 \textbf{Add Sources
 \begin{itemize}
   \item \textbf{Add or create design sources}：设计源码（\texttt{.v}、\texttt{.vhd}），本步要做的；
   \item \textbf{Add or create constraints}：约束文件（XDC），本节用不到；
-  \item \textbf{Add or create simulation sources}：仿真源码（testbench），下一节写仿真时再用。
+  \item \textbf{Add or create simulation sources}：仿真源码（testbench），在\cref{sec:02-digital-logic-06}写仿真时再用。
 \end{itemize}
 
 点 Next 之后有两个按钮值得区分：\mbox{\textbf{Add Files}} 用来添加电脑上已经写好的 \texttt{.v} 文件；\mbox{\textbf{Create File}} 则在工程里新建一个空文件。本例用 Create File 新建 \texttt{clk\_div}，对话框如\cref{fig:02-hdl-vivado-06}：

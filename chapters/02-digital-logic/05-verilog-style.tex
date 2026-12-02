@@ -1,0 +1,216 @@
+\section{Verilog 代码风格}
+\label{sec:02-digital-logic-05}
+
+对于新手来说，在学习初期编写 Verilog 代码时，良好的代码风格非常重要。我们常说的硬件思维，往往也体现在代码风格上。那么，什么样的代码风格才能帮助我们培养良好的硬件思维呢？
+
+我们接触 CPU 设计时，读的第一本书很可能是《自己动手写 CPU》\citep{c02-openmips-book}。书中几乎对每个代码块都有充分的解释和指导。不过，读懂了 OpenMIPS 核的设计思路，再回到代码里追踪一个信号时，还是容易觉得“写得很乱”。比如，要弄清楚哪些指令会写寄存器，就得在多个指令分支之间来回翻找。
+
+再看《CPU 设计实战：LoongArch 版》\citep{c02-loongarch-book}和 OpenLA500 工程。OpenLA500 的译码级把同一信号的计算集中在一起，读者可以沿着信号的来源追踪数据。接下来，我们以这两个工程为例，用一个“手电筒模型”来理解本节采用的代码风格。
+
+\begin{itemize}
+  \item 时钟触发的 \texttt{always} 块用非阻塞赋值 \texttt{<=} 保存状态。这部分的 \texttt{reg} 可以看作“手电筒”。
+  \item 其他运算、比较、字段提取和数据选择用 \texttt{assign} 表达。这部分可以看作“光”。
+\end{itemize}
+
+\subsection{手电筒模型}
+
+\begin{itemize}
+  \item \textbf{保存状态的寄存器是手电筒。}它保持当前值，直到下一个允许更新的时钟沿。时钟触发的 \texttt{always} 块描述怎样切换它的状态，就像开关灯一样。
+  \item \textbf{传递信号的 \texttt{wire} 是光线。}在这个模型里，可以从一个寄存器接出多条“光线”，也可以用 \texttt{assign} 把多个寄存器或输入端口的值组合起来。当源信号变化时，相连的组合电路会随之重新计算。
+\end{itemize}
+
+我们来看 OpenLA500 的译码模块 \texttt{id\_stage.v}\citep{c02-openla500-id}。\cref{fig:02-style-stage-register}截取了第 400 行附近的代码。这里同一个 \texttt{always} 块里有两处判断。第一处更新有效位，控制条件较多。我们先读第二处，看译码级何时接收数据。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[trim=0 0 360bp 188bp,clip,width=.65\linewidth]{figures/05-verilog-style/openla500-stage-register.png}
+  \caption{OpenLA500 译码级在同一时钟沿更新有效位和数据寄存器}
+  \label{fig:02-style-stage-register}
+\end{figure}
+
+\begin{lstlisting}[language=Verilog,numbers=none]
+always @(posedge clk) begin
+    if (fs_to_ds_valid && ds_allowin) begin
+        fs_to_ds_bus_r <= fs_to_ds_bus;
+    end
+end
+\end{lstlisting}
+
+先找出这段代码控制的“手电筒”。它就是赋值左侧的 \texttt{fs\_to\_ds\_bus\_r}，在这个模块中声明为 \texttt{reg}。再逐行读，就能回答三个问题。
+
+\begin{enumerate}
+  \item \textbf{什么时候允许切换？} \texttt{posedge clk} 指定时钟上升沿。在波形上，这个寄存器只在上升沿更新，两个上升沿之间保持原值。
+  \item \textbf{每个上升沿都要切换吗？} 看 \lstinline|fs_to_ds_valid && ds_allowin|。只有取指级给出的数据有效，而且译码级允许接收，这个上升沿才装入数据。
+  \item \textbf{切换成什么值？} 看非阻塞赋值右侧的 \texttt{fs\_to\_ds\_bus}。寄存器保存的是这个时钟沿采样到的总线值。
+\end{enumerate}
+
+\subsection{良好的代码风格}
+
+自己动手写一个流水级时，应该按照什么思路来写？还是看 OpenLA500 的 \texttt{id\_stage.v}。除了上面读过的时序块，后面还有一个时序块保存与分支取消有关的状态。译码所需的运算和数据选择则集中在 \texttt{assign} 语句中。
+
+这种风格让时钟触发的 \texttt{always} 块只负责说明何时保存什么值。读 \texttt{assign} 时，只需看右侧由哪些信号组成，就能追踪左侧结果的来源。
+
+这样写还有一个好处，就是同一个信号的赋值集中在一个地方。例如，在 \texttt{id\_stage.v} 中，有些 \texttt{assign} 语句特别长，但对信号的赋值和各种条件都放在同一个地方。如果把这些内容放进不同的 \texttt{if} 分支，同一个信号在不同情况下的赋值可能分散在各处，中间还穿插着其他信号的赋值，读起来就容易显得很乱。
+
+拿 ALU 操作选择信号举例。OpenMIPS 的译码模块 \texttt{id.v}\citep{c02-openmips-id}按指令分支组织。要找出哪些指令选择哪种运算，需要逐个分支查找 \texttt{aluop\_o} 的赋值，见\cref{fig:02-style-mips-alu}。OpenLA500 则按输出位组织，每一位 \texttt{alu\_op} 的右侧列出所有需要该运算的指令，见\cref{fig:02-style-la-alu}。
+
+\begin{figure}[H]
+  \centering
+  \begin{minipage}[t]{.58\linewidth}
+    \vspace{0pt}\centering
+    \includegraphics[trim=220bp 0 276bp 0,clip,width=\linewidth]{figures/05-verilog-style/openmips-alu-op.png}
+    \caption{OpenMIPS 在各条指令的分支中指定 ALU 操作码}
+    \label{fig:02-style-mips-alu}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{.38\linewidth}
+    \vspace{0pt}\centering
+    \includegraphics[trim=3bp 0 823bp 122bp,clip,width=\linewidth]{figures/05-verilog-style/openla500-alu-op.png}
+    \caption{OpenLA500 按操作位列出指令}
+    \label{fig:02-style-la-alu}
+  \end{minipage}
+\end{figure}
+
+其他信号也能体现出这种区别，比如寄存器堆的写使能。在 OpenMIPS 中，追踪 \texttt{wreg\_o} 需要查看各个分支，见\cref{fig:02-style-mips-we}。在 OpenLA500 中，找到 \texttt{assign gr\_we}，就能沿着这个表达式读出哪些指令会关闭写使能，见\cref{fig:02-style-la-we}。
+
+\begin{figure}[H]
+  \centering
+  \begin{minipage}[t]{.58\linewidth}
+    \vspace{0pt}\centering
+    \includegraphics[trim=211bp 0 313bp 0,clip,width=\linewidth]{figures/05-verilog-style/openmips-write-enable.png}
+    \caption{OpenMIPS 在各条指令的分支中设置写使能}
+    \label{fig:02-style-mips-we}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{.38\linewidth}
+    \vspace{0pt}\centering
+    \includegraphics[trim=5bp 0 486bp 34bp,clip,width=\linewidth]{figures/05-verilog-style/openla500-write-enable.png}
+    \caption{OpenLA500 集中计算写使能}
+    \label{fig:02-style-la-we}
+  \end{minipage}
+\end{figure}
+
+\subsection{如何写清楚一个流水级}
+
+下面以 OpenLA500 的译码级源码 \texttt{id\_stage.v} 为例，看看一个流水级怎样接住上一级的数据，再用 \texttt{assign} 完成译码和计算，最后把结果送给下一级。
+
+\begin{center}
+  上一级送来数据 $\rightarrow$ 时钟沿保存 $\rightarrow$
+  \texttt{assign} 拆分和计算 $\rightarrow$ 送往下一级
+\end{center}
+
+\subsubsection*{第一步：先找出本级收到什么}
+
+OpenLA500 的译码级从取指级接收 \texttt{fs\_to\_ds\_bus}，这是一组打包好的数据，其中包含当前指令、指令对应的 PC，以及其他取指信息。\texttt{fs\_to\_ds\_valid} 表示送来的数据是否有效。读译码公式之前，先问自己两个问题。
+
+\begin{itemize}
+  \item 当前指令和 PC 从哪里来？
+  \item 这组数据什么时候可以被译码级接收？
+\end{itemize}
+
+\subsubsection*{第二步：在时钟沿把输入接住}
+
+源码用 \texttt{fs\_to\_ds\_bus\_r} 保存上一级送来的数据，用 \texttt{ds\_valid} 记录当前译码级保存的数据是否有效。
+
+\CodeListing[Verilog]{code/05-verilog-style/decode-registers.v}{译码级保存有效位和取指总线的时序逻辑（节选）}
+
+可以把 \texttt{fs\_to\_ds\_bus\_r} 想成一支手电筒。当 \texttt{fs\_to\_ds\_valid} 和 \texttt{ds\_allowin} 同时为 1 时，时钟上升沿到来，手电筒就接住 \texttt{fs\_to\_ds\_bus} 这组数据。
+
+\texttt{ds\_valid} 回答的是“这支手电筒里的数据现在有效吗”。复位或冲刷流水线时，有效位清零。允许接收且没有取消条件时，有效位取自 \texttt{fs\_to\_ds\_valid}。流水线暂停、暂时不能接收新数据时，数据寄存器保持原值。
+
+\subsubsection*{第三步：用 \texttt{assign} 把保存的数据拆开}
+
+总线保存好后，源码用 \texttt{assign} 按照约定的位段拆出各个字段。
+
+\begin{lstlisting}[language=Verilog,numbers=none]
+assign {ds_btb_target,
+        ds_btb_index,
+        ds_btb_taken,
+        ds_btb_en,
+        ds_icache_miss,
+        ds_excp,
+        ds_excp_num,
+        ds_inst,
+        ds_pc} = fs_to_ds_bus_r;
+\end{lstlisting}
+
+\texttt{ds\_inst} 是保存下来的指令，\texttt{ds\_pc} 是这条指令对应的地址。可以把它们想成从同一支手电筒分出来的两束光。这里的 \texttt{assign} 只是把总线里的不同位段连接到不同信号上，没有再保存一次数据，也没有多等一个时钟沿。
+
+源码接着从指令中取出需要的字段。
+
+\begin{lstlisting}[language=Verilog,numbers=none]
+assign rd  = ds_inst[4:0];
+assign rj  = ds_inst[9:5];
+assign rk  = ds_inst[14:10];
+assign i12 = ds_inst[21:10];
+\end{lstlisting}
+
+比如 \texttt{rd} 来自指令的低 5 位，\texttt{i12} 来自指令的 \texttt{[21:10]} 位段。\texttt{ds\_inst} 一变化，这些连线就反映出对应位段的值。
+
+\subsubsection*{第四步：用 \texttt{assign} 判断指令类型}
+
+字段准备好之后，译码级根据指令编码判断当前是哪一条指令。源码里用 \texttt{inst\_ori} 表示当前指令是否为 \texttt{ori}。
+
+\begin{lstlisting}[language=Verilog,numbers=none]
+assign inst_ori = op_31_26_d[6'h00] & op_25_22_d[4'he];
+\end{lstlisting}
+
+当指令中对应的操作码字段符合 \texttt{ori} 的编码条件时，\texttt{inst\_ori} 就为 1。这个信号由当前指令字段组合计算出来。只要手电筒里保存的指令换了，译码级就会根据新的指令重新判断。
+
+\subsubsection*{第五步：用 \texttt{assign} 选择并扩展立即数}
+
+\texttt{ori} 使用无符号立即数，因此立即数高位补 0。源码先把使用 12 位无符号立即数的指令归在一起。下面节选基本指令的判断条件。
+
+\begin{lstlisting}[language=Verilog,numbers=none]
+assign need_ui12 = inst_andi | inst_ori | inst_xori;
+\end{lstlisting}
+
+然后在 \texttt{ds\_imm} 的组合表达式中，把 \texttt{i12} 零扩展成 32 位。下面是其中一项。
+
+\begin{lstlisting}[language=Verilog,numbers=none]
+({32{need_ui12}} & {20'b0, i12})
+\end{lstlisting}
+
+\lstinline|{20'b0, i12}| 表示在 12 位立即数前面补 20 个 0，得到 32 位数。当 \texttt{need\_ui12} 为 1 时，这一项把零扩展的值送入 \texttt{ds\_imm} 的组合计算。源码还会在同一个表达式里处理有符号立即数和其他长度的立即数。读 \texttt{ori} 的这条路径时，先判断指令需要哪种立即数，再看 \texttt{assign} 怎样生成对应的扩展结果。
+
+\subsubsection*{第六步：把译码结果送往执行级}
+
+译码级会继续计算操作数、目的寄存器编号和控制信号，再把执行级需要的内容组合进 \texttt{ds\_to\_es\_bus}。源码中的总线包括 \texttt{alu\_op}、\texttt{dest}、\texttt{ds\_imm}、寄存器操作数和 \texttt{ds\_pc} 等字段。
+
+\CodeListing[Verilog]{code/05-verilog-style/decode-to-execute.v}{打包送往执行级的数据总线（省略高位的其他字段）}
+
+这段 \texttt{assign} 把译码级已经算好的结果连成一组数据，送给执行级。下一级在自己的时序逻辑中保存收到的数据，然后继续进行计算。读这段源码时，可以沿着下面的路线追踪。
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+  \toprule
+  信号 & 数据经过的操作 \\
+  \midrule
+  \texttt{fs\_to\_ds\_bus} & 取指级送来数据 \\
+  \texttt{fs\_to\_ds\_bus\_r} & 译码级在时钟沿保存 \\
+  \texttt{ds\_inst}、\texttt{ds\_pc} & 拆出指令和 PC \\
+  \texttt{inst\_ori}、\texttt{ds\_imm}、\texttt{alu\_op}、\texttt{dest} &
+    取字段、识别指令、生成立即数及控制信号 \\
+  \texttt{ds\_to\_es\_bus} & 打包，交给执行级保存并继续计算 \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+写一个流水级时，也可以照这个顺序来。先确认本级收到什么，再找出时钟沿要保存哪些数据，然后根据保存的数据用 \texttt{assign} 完成计算，最后把结果连给下一级。
+
+\begin{center}
+  取指结果 $\rightarrow$ IF/ID 寄存器 $\rightarrow$ 译码组合逻辑 $\rightarrow$ ID/EX 寄存器
+\end{center}
+
+\subsection{《自己动手写 CPU》的代码怎么改}
+
+可以从 OpenMIPS 的译码模块 \texttt{id.v} 开始练习。先挑一条指令，按下面的步骤整理。
+
+\begin{enumerate}
+  \item \textbf{先找流水寄存器边界。}看 \texttt{inst\_i}、\texttt{pc\_i} 是从哪里来的，再看译码结果由哪个寄存器送往执行级，确认已有的寄存器保存点。
+  \item \textbf{先整理指令字段。}把指令中的操作码、寄存器编号和立即数字段分别取出来，写清楚每个字段代表什么。
+  \item \textbf{再整理指令判断。}为 \texttt{ori}、\texttt{add} 等指令分别写出“这是不是该指令”的判断信号。这样读代码时，可以先看懂指令识别，再看它对应的控制信号。
+  \item \textbf{把组合计算改成清楚的连接关系。}例如目的寄存器编号来自哪个指令字段，立即数怎样扩展，ALU 操作类型如何选择，都用 \texttt{assign} 表达。\textbf{每个输出必须在一个地方说明它的来源和选择条件。}
+\end{enumerate}
+
+\subsection{总结}
+
+写流水级时，先找到本级输入数据由哪个流水寄存器保存，再看清楚这些数据如何通过 \texttt{assign} 变成送往下一级的结果。把寄存器想成手电筒，把 \texttt{wire} 想成光线。手电筒在时钟沿保存数据，光线负责传递和组合计算。沿着“输入寄存器—组合计算—下一级寄存器”这条线写，也沿着这条线检查，代码就更容易读懂。
