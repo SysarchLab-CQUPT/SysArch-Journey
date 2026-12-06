@@ -114,7 +114,7 @@ Run workflow** 手动触发。
 
 ### 每周进度怎么填
 
-北京时间每周日 19:00，机器人检查已认领、尚在执行的任务。每位执行人在自己负责的每个 Issue
+北京时间每周日 19:00 起，机器人提醒已认领、尚在执行的任务。每位执行人在自己负责的每个 Issue
 下新发一条评论，以 `/progress` 开头，接空格或换行，再写当前进展或遇到的阻碍。例如：
 
 ```text
@@ -122,12 +122,15 @@ Run workflow** 手动触发。
 ```
 
 周日白天可提前填写，错过周日晚也可以在接下来的周一至周六补报。允许编辑本轮新发的评论来修正格式。
-机器人每 5 分钟检查一次评论，登记后会在 Issue 留下回执，并停止本轮对该人的提醒。多人认领时分别登记。
-尚未登记时，机器人在 Issue 下 @ 执行人，上次提醒满 30 分钟后再提醒。连续两个或更多周日缺报时仍只提醒执行人，认领继续保留。
+发布或编辑有效的 `/progress` 评论会直接触发登记，机器人会在同一 Issue 留下回执。周日 19:00 前提交也能收到当周回执。
+每位执行人在每个 Issue 每轮只收到一次回执。尚未登记时，机器人在 Issue 下 @ 执行人，上次提醒满 30 分钟后才会再次提醒。
+连续两个或更多周日缺报时仍只提醒执行人，认领继续保留。
 进入复核、关闭或解除认领后，该任务的对应提醒停止；周日 19:00 后新认领的从下周日开始。
 
-需要邮件提醒的成员，请在 GitHub 的 **Settings → Notifications** 中为参与和被 @ 的通知启用 **Email**。
-实际提醒时间受 GitHub Actions 调度影响。[GitHub 通知设置](https://github.com/settings/notifications)
+GitHub Actions 可能延迟启动。除周日 19:00 外，每小时第 07、22、37、52 分也安排补查。
+维护者可在 **Actions → Task Progress → Run workflow** 选择默认分支，补发到期提醒并登记已有进度。[进度检查运行记录](https://github.com/SysarchLab-CQUPT/SysArch-Journey/actions/workflows/task-progress.yml)
+
+需要邮件提醒的成员，请在 GitHub 的 **Settings → Notifications** 中为参与和被 @ 的通知启用 **Email**。[GitHub 通知设置](https://github.com/settings/notifications)
 
 任务之外还有几种模板："技术问题"用来提问（写清章节位置和完整报错），
 "报告文档问题"用来报错字、技术错误和排版问题，"协作项目提议"用来发起多人参与的子课题。
