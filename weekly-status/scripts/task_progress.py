@@ -36,11 +36,10 @@ def recommended_date(issue, confirmed_at):
         return ""
 
 
-def current_round(now):
+def sunday_checkpoint(now):
     local = now.astimezone(BEIJING)
     sunday = local.date() - timedelta(days=(local.weekday() + 1) % 7)
-    due = datetime.combine(sunday, time(19), BEIJING)
-    return due if due <= local else due - WEEK
+    return datetime.combine(sunday, time(19), BEIJING)
 
 
 def has_report(comments, login, start, end):
@@ -87,17 +86,11 @@ class ProgressAPI(GitHubClient):
 def record(api, number, kind, week, logins, message):
     people = ",".join(logins)
     api.comment(number, f"<!-- task-progress:{kind} week={week} executors={people} -->\n{message}")
+    print(f"#{number} {kind} week={week} executors={people}")
 
 
-def check_issue(api, number, due, now):
+def check_issue(api, number, due, *, remind_at=None, comment_id=None):
     path = f"/issues/{number}"
-    # The latest assignment event also covers manual assignments and reassignments.
-    assigned = {}
-    for event in api.pages(path + "/events"):
-        if event["event"] == "assigned" and event.get("assignee"):
-            login = event["assignee"]["login"].lower()
-            assigned[login] = max(assigned.get(login, ""), event["created_at"])
-
     issue = api.request(path)
     if not active_task(issue):
         return
@@ -105,8 +98,21 @@ def check_issue(api, number, due, now):
     if any(marker(c, REVIEW_MARKER) for c in comments):
         return
 
+    # Read the current version of the triggering comment, including any later edits.
+    reports = comments
+    if comment_id is not None:
+        reports = [c for c in comments if c["id"] == comment_id]
+
+    # The latest assignment event also covers manual assignments and reassignments.
+    assigned = {}
+    for event in api.pages(path + "/events"):
+        if event["event"] == "assigned" and event.get("assignee"):
+            login = event["assignee"]["login"].lower()
+            assigned[login] = max(assigned.get(login, ""), event["created_at"])
+
     start = due.replace(hour=0)
     week = start.date().isoformat()
+    next_week = (start + WEEK).date().isoformat()
     received = set()
     last_reminders = {}
     for comment in comments:
@@ -115,8 +121,7 @@ def check_issue(api, number, due, now):
             continue
         for login in progress[3].split(","):
             if progress[1] == "received":
-                if progress[2] == week:
-                    received.add(login)
+                received.add((progress[2], login))
             else:
                 sent = parse_github_time(comment["created_at"])
                 last_reminders[login] = max(last_reminders.get(login, sent), sent)
@@ -125,15 +130,18 @@ def check_issue(api, number, due, now):
     for user in issue["assignees"]:
         login = user["login"].lower()
         since = parse_github_time(assigned.get(login, issue["created_at"]))
-        if user["type"] == "Bot" or since > due or login in received:
+        if user["type"] == "Bot" or since > due or (week, login) in received:
             continue
-        if has_report(comments, login, max(start, since), start + WEEK):
+        if has_report(reports, login, max(start, since), start + WEEK):
             submitted.append(login)
             continue
-        # On Sunday morning, an early report for tonight also silences last week's reminders.
-        if now >= start + WEEK and has_report(comments, login, start + WEEK, due + WEEK):
+        if remind_at is None:
             continue
-        if login not in last_reminders or now - last_reminders[login] >= INTERVAL:
+        # On Sunday morning, an early report for tonight also silences last week's reminders.
+        if remind_at >= start + WEEK:
+            if (next_week, login) in received or has_report(comments, login, start + WEEK, due + WEEK):
+                continue
+        if login not in last_reminders or remind_at - last_reminders[login] >= INTERVAL:
             missing.append(login)
 
     if submitted:
@@ -146,8 +154,16 @@ def check_issue(api, number, due, now):
                "开头命令后请留一个空格或换行，再写目前的进展或阻碍。")
 
 
+def acknowledge(api, event):
+    comment = event["comment"]
+    due = sunday_checkpoint(parse_github_time(comment["created_at"]))
+    check_issue(api, event["issue"]["number"], due, comment_id=comment["id"])
+
+
 def remind(api, now):
-    due = current_round(now)
+    due = sunday_checkpoint(now)
+    if now < due:
+        due -= WEEK
     # Enable existing assignments at the first Sunday checkpoint after rollout.
     workflow = api.request("/actions/workflows/task-progress.yml")
     if due < parse_github_time(workflow["created_at"]):
@@ -156,7 +172,7 @@ def remind(api, now):
     for issue in api.pages("/issues", state="open"):
         if active_task(issue):
             try:
-                check_issue(api, issue["number"], due, now)
+                check_issue(api, issue["number"], due, remind_at=now)
             except RuntimeError as error:
                 errors.append(f"#{issue['number']}: {error}")
     if errors:
@@ -167,7 +183,10 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["recommended-date"]:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         print("date=" + recommended_date(event["issue"], event["comment"]["created_at"]))
+    elif sys.argv[1:] == ["acknowledge"]:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        acknowledge(ProgressAPI(), event)
     elif sys.argv[1:] == ["remind"]:
         remind(ProgressAPI(), datetime.now(BEIJING))
     else:
-        sys.exit("usage: task_progress.py recommended-date | remind")
+        sys.exit("usage: task_progress.py recommended-date | acknowledge | remind")

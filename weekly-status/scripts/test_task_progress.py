@@ -35,7 +35,8 @@ class IssueAPI:
         return {"/issues/1/comments": self.comments, "/issues/1/events": self.events}[path]
 
     def post(self, login, body, at, kind="User"):
-        comment = {"user": user(login, kind), "body": body, "created_at": at.isoformat()}
+        comment = {"id": len(self.comments) + 1, "user": user(login, kind),
+                   "body": body, "created_at": at.isoformat()}
         self.comments.append(comment)
         return comment
 
@@ -47,6 +48,11 @@ class IssueAPI:
         self.now = when
         before = len(self.comments)
         progress.remind(self, when)
+        return [c["body"] for c in self.comments[before:]]
+
+    def acknowledge(self, comment):
+        before = len(self.comments)
+        progress.acknowledge(self, {"issue": self.issue, "comment": comment})
         return [c["body"] for c in self.comments[before:]]
 
 
@@ -80,6 +86,49 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(self.api.tick(SUNDAY), [])
         self.assertEqual(self.api.tick(SUNDAY + timedelta(minutes=29)), [])
         self.assertEqual(self.api.tick(SUNDAY + timedelta(minutes=30)), [first])
+
+    def test_1858_comment_gets_one_receipt_then_only_other_assignee_is_reminded(self):
+        self.api.now = SUNDAY - timedelta(minutes=2)
+        report = self.api.post("Alice", "/progress 已完成实验教程", self.api.now)
+        receipt, = self.api.acknowledge(report)
+        self.assertIn("received week=2026-12-06 executors=alice", receipt)
+        self.assertEqual(self.api.acknowledge(report), [])
+        reminder, = self.api.tick(SUNDAY)
+        self.assertIn("reminder week=2026-12-06 executors=bob", reminder)
+        self.assertEqual(self.api.acknowledge(report), [])
+
+    def test_comment_event_only_acknowledges_the_current_version_of_that_comment(self):
+        self.api.post("Alice", "/progress 要由另一次事件或补查登记", SUNDAY)
+        report = self.api.post("Bob", "/progressive 尚在实验", SUNDAY)
+        self.assertEqual(self.api.acknowledge(report), [])
+        report.update(body="/PROGRESS\n已完成", updated_at=(SUNDAY + timedelta(days=1)).isoformat())
+        receipt, = self.api.acknowledge(report)
+        self.assertIn("received week=2026-12-06 executors=bob", receipt)
+        recovered, = self.api.tick(SUNDAY + timedelta(days=1))
+        self.assertIn("executors=alice", recovered)
+        self.assertEqual(self.api.acknowledge(self.api.comments[0]), [])
+        old = self.api.post("Alice", "/progress 上一轮", SUNDAY - progress.WEEK)
+        old["updated_at"] = SUNDAY.isoformat()
+        self.assertEqual(self.api.acknowledge(old), [])
+
+    def test_early_receipt_still_silences_previous_round_after_comment_edit(self):
+        self.api.now = SUNDAY + progress.WEEK - timedelta(hours=3)
+        report = self.api.post("Bob", "/progress 提前提交", self.api.now)
+        receipt, = self.api.acknowledge(report)
+        self.assertIn("received week=2026-12-13 executors=bob", receipt)
+        report["body"] = "见已登记的进度"
+        reminder, = self.api.tick(self.api.now)
+        self.assertIn("reminder week=2026-12-06 executors=alice", reminder)
+
+    def test_comment_event_respects_assignment_cutoff_and_review(self):
+        self.api.events = [{"event": "assigned", "assignee": user("Alice"),
+                            "created_at": (SUNDAY + timedelta(seconds=1)).isoformat()}]
+        for login in ("Alice", "outsider"):
+            report = self.api.post(login, "/progress 进展", SUNDAY + timedelta(days=1))
+            self.assertEqual(self.api.acknowledge(report), [])
+        self.api.post(BOT_LOGIN, "<!-- task-review:pending executor=bob -->", SUNDAY, "Bot")
+        report = self.api.post("Bob", "/progress 完成", SUNDAY)
+        self.assertEqual(self.api.acknowledge(report), [])
 
     def test_early_multiline_report_stops_only_its_author(self):
         self.api.post("aLiCe", " \r\n/PROGRESS\r\n完成了仿真", SUNDAY - timedelta(hours=4))
