@@ -3,6 +3,16 @@ name: Task Review
 on:
   issue_comment:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: '补处理交付评论的任务 Issue 编号'
+        required: true
+        type: number
+      comment_id:
+        description: '执行人原始 /complete 评论的 ID（链接中 issuecomment- 后的数字）'
+        required: true
+        type: string
   issues:
     types: [closed]
 
@@ -13,19 +23,33 @@ permissions:
 jobs:
   handle-review:
     name: Handle review command
-    if: github.event_name == 'issue_comment' && (contains(github.event.comment.body, '/complete') || contains(github.event.comment.body, 'LGTM'))
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' &&
+       (contains(github.event.comment.body, '/complete') || contains(github.event.comment.body, 'LGTM')))
     concurrency:
-      group: task-review-${{ github.event.issue.number }}
-      cancel-in-progress: false
+      group: task-review-${{ github.event.issue.number || inputs.issue_number }}
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - name: Process review
         uses: actions/github-script@v7
         with:
           script: |
-            const issue = context.payload.issue;
-            const currentComment = context.payload.comment;
-            const command = currentComment.body.trim();
+            const {owner, repo} = context.repo;
+            const replay = context.eventName === 'workflow_dispatch';
+            const issueNumber = replay ? Number(context.payload.inputs.issue_number) : context.payload.issue.number;
+            const {data: issue} = await github.rest.issues.get({owner, repo, issue_number: issueNumber});
+            if (issue.state !== 'open' || issue.pull_request || !/^\[TASK\]\s+\S/.test(issue.title)) {
+              return;
+            }
+            const currentComment = replay
+              ? (await github.rest.issues.getComment({owner, repo, comment_id: context.payload.inputs.comment_id})).data
+              : context.payload.comment;
+            const isComplete = /^\/complete(?=$|[\s:：,，.!！。;；\-—])/i.test(currentComment.body.trim());
+            if (replay && (currentComment.issue_url !== issue.url || !isComplete)) {
+              throw new Error('请选择此任务下以 /complete 开头的交付评论。');
+            }
             const lgtmReviewLevel = body => {
               const text = (body || '').trim();
               const match = text.match(/^LGTM(?=$|[\s:：,，.!！。;；\-—]+)/i);
@@ -35,17 +59,10 @@ jobs:
               const suggestion = text.slice(match[0].length).match(/[\p{L}\p{N}]/gu) || [];
               return suggestion.length >= 8 ? 'suggestion' : 'plain';
             };
-            if (issue.pull_request || !/^\[TASK\]\s+\S/.test(issue.title)) {
-              return;
-            }
-            const isComplete = command.toLowerCase() === '/complete';
             if (!isComplete && !lgtmReviewLevel(currentComment.body)) {
               return;
             }
 
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const issueNumber = issue.number;
             const actor = currentComment.user.login;
             const markerPattern = /<!-- task-review:(pending|resolved) executor=([A-Za-z0-9-]+) -->/;
             const sameUser = (left, right) => left.toLowerCase() === right.toLowerCase();
@@ -76,10 +93,16 @@ jobs:
             const reviewPending = stateMatch?.[1] === 'pending';
             const executor = reviewPending ? stateMatch[2] : null;
 
-            if (command.toLowerCase() === '/complete') {
+            if (isComplete) {
               const isAssignee = issue.assignees.some(assignee => sameUser(assignee.login, actor));
               if (!isAssignee) {
+                if (replay) {
+                  throw new Error('原评论作者须是当前任务执行人。');
+                }
                 await reply(`只有当前 Assignee 可以使用 \`/complete\` 发起审查。`);
+                return;
+              }
+              if (replay && stateMatch) {
                 return;
               }
               if (reviewPending) {
