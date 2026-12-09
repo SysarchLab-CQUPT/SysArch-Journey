@@ -13,8 +13,99 @@
 
 \subsection{K 近邻（KNN）算法}
 \label{sec:08-machine-learning-01-02}
-% TODO：撰写本小节正文，并按需补充公式、图表、代码和参考文献。
-待补充。
+% 由 8.1.2 语雀原稿转换：保留作者措辞、公式与顺序；仅调整 LaTeX 排版。
+在上一小节中，我们了解了机器学习的基本概念，以及机器学习的算法分类，回顾一下，机器学习的算法主要分为四类，有监督学习，无监督学习，半监督学习，强化学习。在本节我们主要介绍K近邻算法在有监督学习中的应用，主要应用于回归与分类两种情形。
+
+\Needspace{4\baselineskip}
+\subsubsection*{KNN算法简介}
+
+\textbf{KNN算法的思想}：如果一个样本在特征空间中的K个最相似的样本属于同一类别，那么这个样本也应该属于这一类别。
+
+\textbf{样本间的相似性}：通常使用距离来衡量样本间的相似性，这里我们主要使用\textbf{欧式距离}（两个样本各对应特征维度差的平方和开根号）进行衡量。
+
+\Needspace{4\baselineskip}
+\subsubsection*{KNN分类算法：}
+
+K表示考虑离预测值的距离最近的K个标签进行投票分类。
+
+\begin{center}
+  \includegraphics[width=.72\linewidth]{figures/01-ml-basics/knn-classification-points.png}
+\end{center}
+
+如图有ABCDE五个已知样本数据，假定这五条样本均有两个特征维度，其中圆圈代表标签为甲类，三角形代表标签为乙类。现有一待测点Q，我们知道其各个维度的特征，现在需要来预测其标签。
+
+\textbf{计算过程如下：}
+
+\Needspace{3\baselineskip}
+\noindent 1. 计算ABCDE五个点各点与Q之间的欧式距离，以C点为例：\par
+
+已知C为（4，4），Q为（3，3），其中两个坐标分别代表该样本在对应特征维度下的已知值。
+
+其\textbf{欧式距离}为：\(d(Q,C)=\sqrt{(3-4)^2+(3-4)^2}=\sqrt{2}\approx1.41\)
+
+\Needspace{3\baselineskip}
+\noindent 2. 类似的，我们可以算出ABCDE五点到Q的欧氏距离，并且\textbf{按照距离从近到远排序}：\par
+
+\begin{center}
+  \includegraphics[width=.48\linewidth]{figures/01-ml-basics/knn-classification-distances.png}
+\end{center}
+
+\Needspace{3\baselineskip}
+\noindent 3. 这里人为给定K的取值：当K=3 时，我们可以看到，距离Q最近的三点ACB它们的标签分别是：甲类，甲类，乙类。三者进行投票，甲类：2票 > 乙类：1票。因此在K=3 下，KNN算法预测Q的类别为甲类。\par
+
+类似的，如果我们取K=5 时，那么我们可以看到离Q最近的五点的分类：甲类，甲类，乙类，乙类，乙类。
+
+与上文类似，五点进行投票，最终Q却被预测为乙类。
+
+\textbf{超参数}：像这种事先人为给定的，对模型预测有影响的参数，我们称为超参数，通常超参数并不是通过训练直接调节与选择的，下一节课我们将详细讲解超参数的选择。
+
+\Needspace{4\baselineskip}
+\subsubsection*{KNN回归算法：}
+
+在上文我们讲解了KNN分类算法，与KNN分类算法类似，KNN回归算法也是考虑离预测点距离最近的K个点，只不过与分类算法不同的是，回归问题的标签值是连续的，所以我们不能通过投票来解决最后预测点的标签问题，通常情况下，我们选择取最近的K个样本的标签值的平均值作为预测样本的标签值。
+
+\Needspace{3\baselineskip}
+\noindent 1. 与上文一致，还是先计算各点与待测点之间各特征维度的欧式距离\par
+
+\Needspace{3\baselineskip}
+\noindent 2. 与上文一致，还是按照距离大小进行排列。\par
+
+\begin{center}
+  \includegraphics[width=.76\linewidth]{figures/01-ml-basics/knn-regression-example.png}
+\end{center}
+
+\Needspace{3\baselineskip}
+\noindent 3. 如果，找到离预测点最近的K个点，把它们的标签值取平均值，以K=3 为例：\par
+
+\[
+\hat{y} = \frac{47 + 58 + 79}{3} \approx 61.33
+\]
+
+\textbf{K值的选择}：K值的选择对模型有不小的影响：当K值过大时容易产生欠拟合，当K值过小时容易产生过拟合。
+
+\Needspace{4\baselineskip}
+\subsubsection*{常用的距离度量公式：}
+
+\Needspace{3\baselineskip}
+\noindent 1. 欧式距离：各特征维度的平方的和再开根号。\par
+
+\[
+d(x,y)=\sqrt{\sum_{i=1}^{n}(x_i-y_i)^2}
+\]
+
+\Needspace{3\baselineskip}
+\noindent 2. 曼哈顿距离：对应维度差值的绝对值求和。\par
+
+\[
+d(x,y)=\sum_{i=1}^{n}|x_i-y_i|
+\]
+
+\Needspace{3\baselineskip}
+\noindent 3. 切比雪夫距离：对应维度的差值的绝对值求最大值。\par
+
+\[
+d(x,y)=\max_{1\leq i\leq n}|x_i-y_i|
+\]
 
 \subsection{超参数选择与交叉验证}
 \label{sec:08-machine-learning-01-03}
