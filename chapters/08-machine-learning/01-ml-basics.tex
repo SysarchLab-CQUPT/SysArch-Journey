@@ -8,8 +8,70 @@
 
 \subsection{认识机器学习与建模流程}
 \label{sec:08-machine-learning-01-01}
-% TODO：撰写本小节正文，并按需补充公式、图表、代码和参考文献。
-待补充。
+% 从用户提供的语雀 Markdown 原样转换；仅转换格式和图片路径。
+% 原稿中的措辞、概念表述、标点与顺序均保留，未作内容校订。
+\subsubsection*{8.1.1.1 认识机器学习}
+
+\par\addvspace{.7\baselineskip}\Needspace{4\baselineskip}
+\noindent\textbf{什么是机器学习}\par\nopagebreak
+
+\textbf{机器学习}：对于给定的任务Task，在合理的性能度量Performer的前提下，某计算机程序可以自主学习任务Task的经验Experience，并且随着提供大量的优质经验E，该程序对任务T的性能会得到提升。
+
+\textbf{作者的话}：与计算机相关的许多东西本质上都是在模拟人的行为，计算机的诞生是模拟人在纸笔上计算的过程，而机器学习是在模拟人对于某一任务的学习过程，从青涩到熟练，最后惟手熟尔，之后学习的\textbf{神经网络}，本质也是在模拟人脑内部的神经元间的信号传播，以及\textbf{注意力机制}，也是由人的注意力所抽象来的。
+
+\textbf{机器学习算法分类}：机器学习的算法常分为四种。
+
+\begin{enumerate}
+  \item \textbf{有监督学习：训练集有特征有标签。}
+  \item \textbf{无监督学习：训练集有特征无标签}
+  \item \textbf{半监督学习：训练集有部分有标签有部分没有标签}
+  \item \textbf{强化学习：agent基于在该环境中进行的动作所得到的奖励与惩罚，调整动作，目的是获得更多的奖励与更少的惩罚。}
+\end{enumerate}
+
+注意：在本文机器学习中我们主要研究前三种算法，并且本章的机器学习部分也是随着这三种算法而展开的，上述定义涉及的术语将在接下来讲解。
+
+\par\addvspace{.7\baselineskip}\Needspace{4\baselineskip}
+\noindent\textbf{机器学习中常见的术语：}\par\nopagebreak
+
+\textbf{样本}：如图，其中一行便是一个样本，样本就是用于训练模型的一条数据。
+
+\textbf{特征}：我们知道描述一个东西我们需要从多个维度进行描述，比如描述房子，可能会考虑卧室数量，面积等等，其中面积，卧室数量这些维度本身被称为特征，也就是一个用来描述一个样本的。特征是我们的模型训练所输入的。
+
+% <!-- 这是一张图片，ocr 内容为： -->
+
+\begin{center}
+  \includegraphics[width=.94\linewidth]{figures/01-ml-basics/housing-data.png}
+\end{center}
+
+\textbf{标签}：我们的目的是预测房价，而房价由面积，卧室数量这些特征所决定，其中房价被称为标签，标签是我们模型预测所输出的结果。
+
+\textbf{数据集的划分}：我们知道机器学习需要学习，那么可以自然而然地推出数据集起码应该有训练集与测试集两个划分，其中\textbf{训练集}是用来训练模型的，也就是用来学习的，而\textbf{测试集}是用来测试模型是否在训练集学到东西。除了这两个还常常有验证集，\textbf{验证集}通常是用来确定超参数的，也就是用来调整我们人为设定的一些参数的，以及在多个模型中选择表现更好的模型，以及选择训练方案等的数据集。
+
+\textbf{由机器学习各个算法所涵盖的几类问题}：在有监督学习中我们常常需要解决两类问题：1. 回归类问题：也就是类似于房价预测这种标签值连续的问题。2. 分类问题：也就是类似于区分图片是猫还是狗的这种标签值离散的问题。在无监督学习中我们常解决：聚类问题：在面向没有标签的数据时，我们需要根据数据的特征本身的相似度来把它们划分成几个大类。
+
+\par\addvspace{.7\baselineskip}\Needspace{4\baselineskip}
+\noindent\textbf{机器学习建模流程：}\par\nopagebreak
+
+机器学习的建模流程常常有以下五个步骤。
+
+\begin{enumerate}
+  \item \textbf{获取数据}：得到适合模型训练的原始数据。
+  \item \textbf{数据的基本处理}：对原始数据进行处理，比如处理缺失值等。
+  \item \textbf{特征工程}：利用专业知识处理数据，让机器学习算法效果最好。
+  \item \textbf{模型训练}：进行训练。
+  \item \textbf{模型评估}：评估模型的能力。
+\end{enumerate}
+
+\Needspace{4\baselineskip}
+其中特征工程主要包括：
+
+\begin{enumerate}
+  \item \textbf{特征提取}：从原始数据的众多特征中提取与任务相关的特征。（将与任务无关的特征删除，只保留有关的）
+  \item \textbf{特征预处理}：因为特征的单位不同，可能需要进行归一化，标准化等操作。即统一单位等。
+  \item \textbf{特征降维}：删掉多余的特征，将三维的特征变为二维。
+  \item \textbf{特征选择}：从原始数据中提取与任务强相关的特征。（不会改变原数据的特征数量）
+  \item \textbf{特征融合}：将多个特征融合为一个组合特征。
+\end{enumerate}
 
 \subsection{K 近邻（KNN）算法}
 \label{sec:08-machine-learning-01-02}
