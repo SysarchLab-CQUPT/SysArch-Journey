@@ -1,9 +1,731 @@
 \section{算子与工作负载分析}
 \label{sec:08-ai-accelerator-02}
 
-% TODO：撰写本节正文。建议结构：
-%   1) 问题引入与学习目标
-%   2) 原理与机制（配图、公式）
-%   3) 示例或实验步骤
-%   4) 小结与思考题
-本节待撰写。
+假设有两个 $n\times n$ 单精度浮点矩阵 $A$ 和 $B$，在内存中都按行连续存放：第 $k$ 行第 $j$ 列的元素写作 \lstinline|B[k * n + j]|。要计算矩阵乘积 $C = A \times B$，下面给出了两种常见写法（留意它们不仅改变了循环次序，也改变了写入 \texttt{C} 的方式——前者先用局部变量求和再覆盖，后者直接在 \texttt{C} 上累加）：
+
+\begin{lstlisting}[language=C,numbers=none,framexleftmargin=0pt]
+/* 写法一：i -> j -> k */
+for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++) {
+        float sum = 0.0f;
+        for (int k = 0; k < n; k++)
+            sum += A[i * n + k] * B[k * n + j];
+        C[i * n + j] = sum;
+    }
+
+/* 写法二：i -> k -> j（需先将 C 清零） */
+for (int i = 0; i < n; i++)
+    for (int k = 0; k < n; k++) {
+        float a = A[i * n + k];
+        for (int j = 0; j < n; j++)
+            C[i * n + j] += a * B[k * n + j];
+    }
+\end{lstlisting}
+
+先盯住最内层循环里的 \lstinline|B[k * n + j]|。在写法一里，下一轮增加的是 \lstinline|k|，两次读取之间要越过一整行（$n$ 个浮点数，即 $4n$ 字节）；在写法二里，下一轮增加的是 \lstinline|j|，下一个元素就在紧挨着的右侧（只前进 4 字节）。从头到尾，矩阵 $B$ 在内存里没有挪动过，程序做的乘法和加法次数也完全相同。这两种写法在你的电脑上会差出多少时间？
+
+不过，只说“测一次矩阵乘法”，别人仍然没法重复你的实验。矩阵有多大？每个元素占几个字节？是算完一次就结束，还是用同一份权重连续算很多次？把算子本身和这些规模、数据类型与数据复用条件绑在一起，才说清了我们要分析的\textbf{工作负载}（Workload）。后面我们先固定这些条件，再换写法观察运行时间的变化。
+
+神经网络前向计算的核心，正是这类大规模数组与矩阵运算。在\cref{ch:08-machine-learning}中，我们从算法角度认识了各类学习模型；从本章起，我们要站到计算机系统与硬件的角度，看清这些计算在内存与处理器中实际发生了什么。本节先搞清楚多维数组怎样落在一维地址空间里，再手算点积、矩阵乘法与多通道卷积，学会估算计算量和理想数据搬运量并实测运行时间，最后回到开头的矩阵乘法，用实测数据解释性能差距，并推演出专用矩阵加速器的硬件结构。
+
+\subsection{算子、计算图与张量存储}
+\label{sec:09-wl-operator}
+
+\subsubsection{从一行数组加法认识算子}
+
+考虑两个长度为 $n$ 的数组逐元素相加得到 $C[i] = A[i] + B[i]$。在 C 语言中，需要写一个 \lstinline|for| 循环遍历下标 \lstinline|0..n-1|；在 PyTorch 中，同一任务只写一句 \lstinline|C = torch.add(A, B)|，其中的 Add 称为\textbf{算子}（Operator）。
+
+同一个神经网络既可能在通用 CPU 上执行，也可能部署在 GPU 或专用加速器上。不同硬件的并行方式和存储层次截然不同，但数学结果必须一致。系统软件于是把“算什么”和“在某块硬件上怎么算”分开：
+\begin{itemize}
+  \item \textbf{算子（Operator）}规定输入输出数据的形状、数据类型、数学规则以及附加属性（例如卷积的步幅和补零）；
+  \item \textbf{计算内核（Kernel）}规定在特定硬件上的具体实现，例如上面的 C 语言循环、向量化数学库函数，或发往加速器的命令序列。
+\end{itemize}
+
+算子也不等同于\cref{sec:03-riscv-isa-01}中的机器指令。数组长度从 4 扩大到一百万，PyTorch 侧依然是同一个 Add 算子；落到 RISC-V 标量处理器上，一条 \texttt{add} 指令一次只能加两个寄存器，算完一百万个数必须反复执行取数、加法、写回与分支。算子描述的是面向整个数组的任务语义，而非单条指令。
+
+把多个算子按数据流向连起来，就构成\textbf{计算图}（Computational Graph）。\cref{fig:09-wl-comp-graph}展示了一个包含残差直连的简单计算图：先算 $t = A + B$，再算 $y = \operatorname{ReLU}(t)$，最后把原输入 $A$ 加回得到 $z = y + A$。顺着箭头检查数据生命周期：第一个加法算出 $t$ 之后，输入 $B$ 已经用完，可以释放或覆盖；输入 $A$ 却还不能被覆盖，必须一直保留到第二个加法读完它。如果多个相邻算子无需把中间结果写回主存就能连续完成（例如把加法和随后的 ReLU 合并在同一次循环中），即可省去中间张量的读写，这种优化称为\textbf{算子融合}（Operator Fusion）。工程中常用 ONNX 等格式将模型导出为计算图，以便编译器分析依赖并映射到不同硬件\cite{ch9-wl-onnx}。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  data/.style={draw=Muted, fill=white, rounded corners=2pt, minimum width=12mm, minimum height=7mm, font=\sffamily\small},
+  op/.style={draw=Accent, fill=Accent!10, rounded corners=3pt, minimum width=18mm, minimum height=8mm, font=\sffamily\small\bfseries, text=Brand},
+  arr/.style={-{Stealth[length=5pt]}, thick, Brand!75}
+]
+  \node[data] (A) {$A$};
+  \node[data, below=6mm of A] (B) {$B$};
+  \node[op, right=14mm of $(A)!0.5!(B)$] (add1) {Add};
+  \node[op, right=14mm of add1] (relu) {ReLU};
+  \node[op, right=14mm of relu] (add2) {Add};
+  \node[data, right=12mm of add2] (Z) {$z$};
+
+  \draw[arr] (A.east) -- ++(5mm,0) |- (add1.160);
+  \draw[arr] (B.east) -- ++(5mm,0) |- (add1.200);
+  \draw[arr] (add1) -- node[above, font=\footnotesize, text=Muted] {$t$} (relu);
+  \draw[arr] (relu) -- node[above, font=\footnotesize, text=Muted] {$y$} (add2);
+  \draw[arr] (A.north) -- ++(0,6mm) -| node[pos=0.25, above, font=\footnotesize, text=Muted] {残差直连} (add2.north);
+  \draw[arr] (add2) -- (Z);
+\end{tikzpicture}
+\caption{包含残差直连的计算图示例}
+\label{fig:09-wl-comp-graph}
+\end{figure}
+
+\subsubsection{追踪一个数：形状、步长与共享存储}
+
+神经网络算子处理的数组称为\textbf{张量}（Tensor）：0 维是标量，1 维是向量，2 维是矩阵，3 维及以上统称高维张量。图像任务中最常见的是四维张量 $(N, C, H, W)$，依次表示批大小、通道数、高度和宽度。例如单张 $28\times 28$ 灰度图记为 $(1, 1, 28, 28)$。
+
+在程序的寻址视角中，内存是一段一维线性字节地址空间（这描述的是软件看到的地址映射，而不是物理 DRAM 芯片内部存储体与行列阵列的结构）。要把多维张量放进一维地址空间，框架同时记录存放方式与访问规则。先看一个具体例子：把 6 个 64 位整数（\texttt{int64}，每个占 8 字节）\texttt{0, 1, 2, 3, 4, 5} 排成 $2\times 3$ 矩阵
+\[
+  X = \begin{pmatrix} 0 & 1 & 2 \\ 3 & 4 & 5 \end{pmatrix},
+\]
+再取它的转置 $Y = X^T$，以及按新行主序整理后的连续版本 $Z$。我们来追踪数值 3：它在 $X$ 中的下标是 $(1,0)$，转置后在 $Y$ 和 $Z$ 中的下标都变成 $(0,1)$。
+
+\paragraph{实验环境与运行方式}
+本节全部实验均使用完整独立代码，不依赖外部数据集、GPU、开发板或额外脚本文件。只要宿主机已安装 Python 3（含 CPU 版 PyTorch）与支持 C99 的 GCC 编译器，在任意新建空目录保存书中源码即可直接运行。
+
+将\cref{lst:09-wl-stride}保存为 \texttt{stride\_demo.py}。在运行之前，先猜一猜：程序创建好 \texttt{z} 之后，把 \texttt{x[1, 0]} 从 3 改成 99，\texttt{y[0, 1]} 和 \texttt{z[0, 1]} 哪一个会跟着变成 99？
+
+\lstinputlisting[language=Python,numbers=none,framexleftmargin=0pt,showspaces=true,literate={\ }{{\char32}}1,caption={实验一：观察转置视图、连续副本与广播步长（保存为 \texttt{stride\_demo.py}）},label={lst:09-wl-stride}]{code/01-workload/stride_demo.py}
+
+执行 \lstinline|python stride_demo.py|，输出如下：
+
+\begin{lstlisting}[numbers=none,framexleftmargin=0pt]
+x: shape=(2, 3), stride=(3, 1), offset=0, contiguous=True
+y: shape=(3, 2), stride=(1, 3), offset=0, contiguous=False
+z: shape=(3, 2), stride=(2, 1), offset=0, contiguous=True
+修改后: x[1,0]=99, y[0,1]=99, z[0,1]=3
+字节偏移: y[0,1] -> +24 B, z[0,1] -> +8 B
+bias.expand(2, 3): stride=(0, 1)
+x + bias = [[10, 21, 32], [109, 24, 35]]
+\end{lstlisting}
+
+改写 \texttt{x[1, 0]} 后，\texttt{y[0, 1]} 立刻变成 99，而 \texttt{z[0, 1]} 保持为 3。这说明 \texttt{y = x.T} 根本没有在内存中重排数据，只是生成了一个与 \texttt{x} 共用同一段底层存储的\textbf{视图}（View）\cite{ch9-wl-view}；直到调用 \lstinline|contiguous()| 把非连续视图整理为行连续张量，框架才分配新存储并实际复制重排。需要注意，若对本来已经连续的张量调用 \lstinline|contiguous()|，框架通常会直接返回原张量而不发生复制。
+
+下标变了，为何仍能读到同一处地址？秘密就在输出中的\textbf{形状}（Shape）、\textbf{步长}（Stride）与\textbf{视图起始偏移}（\texttt{storage\_offset}）。在 PyTorch 中，步长按\textbf{元素个数}计：二维张量的步长 $(s_0, s_1)$ 表示行下标加 1 跳过 $s_0$ 个元素、列下标加 1 跳过 $s_1$ 个元素。若该视图从底层存储的第 $\mathrm{offset}_0$ 个元素开始（切片常使 $\mathrm{offset}_0 > 0$，本例为 0），则逻辑下标 $(i, j)$ 对应的底层元素下标与字节偏移分别为：
+\begin{equation}
+  \mathrm{index}(i, j) = \mathrm{offset}_0 + i \cdot s_0 + j \cdot s_1,
+  \qquad
+  \mathrm{byte\_offset}(i, j) = \mathrm{index}(i, j) \times \mathrm{sizeof}(\text{elem}).
+  \label{eq:09-wl-stride}
+\end{equation}
+
+把数值 3 代入\cref{eq:09-wl-stride}核对：在 \texttt{x} 中，$s=(3,1)$，\texttt{x[1,0]} 的元素下标为 $0 + 1\times 3 + 0\times 1 = 3$，字节偏移 $+24\text{ B}$；转置后 \texttt{y} 只是把形状改为 $(3,2)$、步长互换为 $(1,3)$，于是 \texttt{y[0,1]} 的元素下标为 $0 + 0\times 1 + 1\times 3 = 3$，依然落在 $+24\text{ B}$；而连续副本 \texttt{z} 按行重排了 6 个数，步长变为 $(2,1)$，\texttt{z[0,1]} 的元素下标变为 $0\times 2 + 1\times 1 = 1$，字节偏移变为 $+8\text{ B}$，如\cref{fig:09-wl-stride-mem}所示。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  cell/.style={draw=Brand!65, fill=white, minimum width=10.5mm, minimum height=7mm, font=\ttfamily\small},
+  hi/.style={draw=Accent, fill=Accent!22, line width=1.1pt, minimum width=10.5mm, minimum height=7mm, font=\ttfamily\small\bfseries},
+  lbl/.style={font=\sffamily\footnotesize, anchor=east, text=Brand},
+  arr/.style={-{Stealth[length=4.5pt]}, thick, Brand!70}
+]
+  % 共享存储排（x 与 y=x.T 共同指向）
+  \foreach \v [count=\idx from 0] in {0,1,2,3,4,5} {
+    \ifnum\v=3
+      \node[hi] (s\idx) at (\idx*1.12+1.2, 0) {\v};
+    \else
+      \node[cell] (s\idx) at (\idx*1.12+1.2, 0) {\v};
+    \fi
+    \node[above=1pt of s\idx, font=\tiny\ttfamily, text=Muted] {+\the\numexpr\idx*8\relax B};
+  }
+  \node[lbl] (lx) at (-0.4, 0.38) {\texttt{x}：$(2,3)$，步长 $(3,1)$};
+  \node[lbl] (ly) at (-0.4, -0.38) {\texttt{y=x.T}：$(3,2)$，步长 $(1,3)$};
+  \draw[arr] (lx.east) -- ++(0.35, 0) |- (s0.165);
+  \draw[arr] (ly.east) -- ++(0.35, 0) |- (s0.195);
+  \node[font=\footnotesize\ttfamily, text=Accent, anchor=west] at (7.55, 0.30) {x[1,0]=3};
+  \node[font=\footnotesize\ttfamily, text=Accent, anchor=west] at (7.55, -0.30) {y[0,1]=3};
+
+  % 独立存储排（z = y.contiguous()）
+  \foreach \v [count=\idx from 0] in {0,3,1,4,2,5} {
+    \ifnum\v=3
+      \node[hi] (z\idx) at (\idx*1.12+1.2, -2.05) {\v};
+    \else
+      \node[cell] (z\idx) at (\idx*1.12+1.2, -2.05) {\v};
+    \fi
+    \node[below=1pt of z\idx, font=\tiny\ttfamily, text=Muted] {+\the\numexpr\idx*8\relax B};
+  }
+  \node[lbl] (lz) at (-0.4, -2.05) {\texttt{z=y.contiguous()}：步长 $(2,1)$};
+  \draw[arr] (lz.east) -- (z0.west);
+  \node[font=\footnotesize\ttfamily, text=Accent, anchor=west] at (7.55, -2.05) {z[0,1]=3};
+\end{tikzpicture}
+\caption{赋值 \texttt{x[1, 0] = 99} 之前，数值 3 在底层存储中的位置（每格 8 字节）}
+\label{fig:09-wl-stride-mem}
+\end{figure}
+
+实验一的最后两行还展示了\textbf{广播}（Broadcasting）：把长度为 3 的偏置向量加到 $2\times 3$ 矩阵的每一行时，\lstinline|bias.expand(2, 3).stride()| 打印出 \texttt{(0, 1)}。行步长为 0 意味着无论行下标 \texttt{i} 取 0 还是 1，都重复读取同一段 3 元素存储，省去了无谓复制。同理，四维图像在内存中也有两种常见排布：PyTorch 默认按 \textbf{NCHW} 把同一通道的所有像素连续存放，而许多推理库与硬件按 \textbf{NHWC} 把同一像素的不同通道紧邻存放，数据排布直接决定了连续读取时一次拿到的是空间邻点还是多通道值。
+
+如果现在要从一块按行存放的 $4\times 8$ 单精度浮点矩阵中，只搬出前 2 列组成一个 $4\times 2$ 子矩阵，每一行要搬 2 个数（8 字节），但相邻两行在主存中的起始地址相隔整整 8 个数（$8\times 4 = 32$ 字节）。硬件搬运控制器（DMA）通常按\textbf{字节}描述这个相邻两行的地址间隔，称为\textbf{主存行距}（本例为 32 B，区别于 PyTorch 按元素计数的步长）。配置具体 DMA 搬运命令的细节将在\cref{sec:08-ai-accelerator-03}结合硬件寄存器展开。
+
+\subsection{从求和树、矩阵乘法到多通道二维卷积}
+\label{sec:09-wl-gemm-conv}
+
+\subsubsection{归约树、点积与矩阵乘法}
+
+按算一个输出需要看几个输入，常见基础算子可粗分为四类，见\cref{tab:09-wl-op-types}。其中，逐元素算子（如 ReLU）彼此独立，最容易并行；而归约算子（如求 $1+2+\cdots+8=36$）要把多个输入汇成一个数。如果从左到右顺序累加，必须串行等待 7 步；如果把相邻元素两两配对做\textbf{树形归约}（\cref{fig:09-wl-reduce-tree}），第 1 层的 4 次加法、第 2 层的 2 次加法都可以同时做，总加法次数仍是 $N-1=7$ 次，但等待深度由 7 步缩短为 $\lceil\log_2 8\rceil = 3$ 步。
+
+\begin{table}[H]
+\centering\small
+\caption{常见基础算子的数据依赖与并行特征}
+\label{tab:09-wl-op-types}
+\begin{tabularx}{\linewidth}{@{}P{22mm}P{28mm}YY@{}}
+\toprule
+类别 & 代表算子 & 数据依赖 & 并行与访存特征 \\
+\midrule
+逐元素 & Add、ReLU & 单个输出只依赖对应输入 & 完全可并行；计算少，常受读写开销制约 \\
+归约 & Sum、Max & 多个输入汇聚为单一标量 & 存在累加依赖；树形归约可缩短等待深度 \\
+复合规整 & Softmax、LayerNorm & 逐元素与多趟归约交替 & 含指数或除法，常需片上融合减少多次扫描 \\
+数据整理 & Transpose、Concat & 无算术乘加，仅改变排布 & 视图可零拷贝，实际重排会消耗完整读写流量 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  leaf/.style={draw=Brand!65, fill=white, rounded corners=2pt, minimum width=9.5mm, minimum height=6.5mm, font=\ttfamily\small},
+  mid/.style={draw=Accent, fill=Accent!12, rounded corners=2pt, minimum width=11mm, minimum height=6.5mm, font=\ttfamily\small\bfseries, text=Brand},
+  top/.style={draw=Brand, fill=Brand!15, rounded corners=2pt, minimum width=13mm, minimum height=7mm, font=\ttfamily\small\bfseries, text=Brand},
+  arr/.style={-{Stealth[length=4.5pt]}, thick, Brand!70}
+]
+  \foreach \v [count=\i from 0] in {1,2,3,4,5,6,7,8} {
+    \node[leaf] (l\i) at (\i*1.45, 0) {\v};
+  }
+  \node[mid] (a0) at (0.725, 1.15) {3};
+  \node[mid] (a1) at (3.625, 1.15) {7};
+  \node[mid] (a2) at (6.525, 1.15) {11};
+  \node[mid] (a3) at (9.425, 1.15) {15};
+  \node[mid] (b0) at (2.175, 2.3) {10};
+  \node[mid] (b1) at (7.975, 2.3) {26};
+  \node[top] (c0) at (5.075, 3.45) {36};
+
+  \foreach \p/\q/\t in {l0/l1/a0, l2/l3/a1, l4/l5/a2, l6/l7/a3, a0/a1/b0, a2/a3/b1, b0/b1/c0} {
+    \draw[arr] (\p.north) -- (\t.south west);
+    \draw[arr] (\q.north) -- (\t.south east);
+  }
+  \node[font=\footnotesize\sffamily, text=Muted, anchor=west] at (10.7, 1.15) {第 1 层（4 次加法）};
+  \node[font=\footnotesize\sffamily, text=Muted, anchor=west] at (10.7, 2.3) {第 2 层（2 次加法）};
+  \node[font=\footnotesize\sffamily, text=Muted, anchor=west] at (10.7, 3.45) {第 3 层（1 次加法）};
+\end{tikzpicture}
+\caption{8 个元素的树形归约，等待深度为 $\lceil\log_2 8\rceil=3$ 步}
+\label{fig:09-wl-reduce-tree}
+\end{figure}
+
+现在把\cref{fig:09-wl-reduce-tree}底部的每个叶子换成一个乘积 $a_k \cdot b_k$，就得到\textbf{向量点积}：先逐项相乘，再把乘积累加到当前\textbf{部分和}（Partial Sum）$s_k$ 上，每一步记为 $s_{k+1} = s_k + a_k \cdot b_k$，称为一次\textbf{乘累加}（Multiply-Accumulate，简称 MAC）。
+
+在通用标量处理器上执行一轮点积循环需要做什么？\cref{fig:09-wl-rv32-dot}给出了整数点积循环对应的简化 RV32IM 标量汇编示意。追踪其中一轮循环：前两条 \texttt{lw} 分别把 \texttt{a[k]} 和 \texttt{b[k]} 从内存取进寄存器；红框里的 \texttt{mul} 和 \texttt{add} 完成本次乘加；随后的四条指令既没有取数据也没有算点积，而是把两个数组指针各加 4 字节、把剩余计数减 1，并在计数不为零时跳回循环开头。需要注意的是，这 8 条指令只描述该简化标量循环的指令构成，并非特定编译器开启循环展开或向量化后的最终输出，也不能直接把指令条数等同于时钟周期数（访存延迟、乘法延迟和分支预测都会影响实际周期）。即便如此，它仍清楚说明了标量核的额外开销：每做一次有效乘加，还要伴随取数、地址递增与循环控制。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/01-workload/rv32-dot.png}
+  \caption{整数向量点积的 C 循环与简化 RV32IM 标量汇编对照}
+  \label{fig:09-wl-rv32-dot}
+\end{figure}
+
+把向量点积成批组织起来，就是\textbf{通用矩阵乘法}（GEMM）。对 $A\in\mathbb{R}^{M\times K}$ 与 $B\in\mathbb{R}^{K\times N}$，输出矩阵 $C = A \times B \in\mathbb{R}^{M\times N}$ 的每个元素是 $A$ 的第 $i$ 行与 $B$ 的第 $j$ 列的点积：
+\begin{equation}
+  C_{ij} = \sum_{k=0}^{K-1} A_{ik} B_{kj},
+  \qquad 0 \le i < M,\; 0 \le j < N.
+  \label{eq:09-wl-gemm}
+\end{equation}
+先用手算定下一组小矩阵，后面排错与脉动阵列都沿用它：令 $A = \bigl(\begin{smallmatrix}1 & 2 \\ 3 & 4\end{smallmatrix}\bigr)$、$B = \bigl(\begin{smallmatrix}5 & 6 \\ 7 & 8\end{smallmatrix}\bigr)$，由\cref{eq:09-wl-gemm}逐元素展开得
+\[
+  C = \begin{pmatrix}
+    1\times 5 + 2\times 7 & 1\times 6 + 2\times 8 \\
+    3\times 5 + 4\times 7 & 3\times 6 + 4\times 8
+  \end{pmatrix}
+  = \begin{pmatrix} 19 & 22 \\ 43 & 50 \end{pmatrix}.
+\]
+计算 $M\times N$ 个输出共需 $M\cdot N\cdot K$ 次 MAC。区分整数 MAC 与浮点运算量：对浮点矩阵乘法，1 次 MAC 包含 1 次浮点乘和 1 次浮点加，通常记为 $\mathrm{FLOP} = 2MNK$；且由于浮点加法不严格满足结合律，不同累加顺序的浮点实现允许存在合理的微小舍入差异。
+
+当 $M=1$ 时，矩阵乘法退化为\textbf{矩阵向量乘法}（GEMV），对应单样本全连接层：矩阵 $B$ 中的每个权重读入一次只做一次乘加，无法在多行输入间复用；当 $M > 1$ 时，权重矩阵 $B$ 的元素个数不变，若假定每个权重只从主存读入一次，则计算量按 $M$ 倍增长而理想权重读取量保持不变（实际主存流量仍取决于缓存容量与具体实现）。
+
+\subsubsection{二维卷积：从单通道到多输入、多输出通道}
+
+深度学习框架（如 PyTorch 的 \lstinline|conv2d|）中习惯称作“卷积”的运算，在数学上通常按\textbf{互相关}（Cross-Correlation）计算，即卷积核直接与窗口对应位置相乘求和，不翻转卷积核。此外，卷积窗口每次移动的像素格数称为\textbf{卷积步幅}（通常记作 $S$），需要与上一节按内存元素计数的张量\textbf{存储步长}区分开。
+
+\paragraph{第一步：单通道小图与亮度差效果}
+先看一个 $3\times 3$ 单通道输入 $I$ 和 $2\times 2$ 卷积核 $K$（无补零 $P=0$、卷积步幅 $S=1$）：
+\[
+  I = \begin{pmatrix} 1 & 3 & 2 \\ 1 & 4 & 1 \\ 2 & 2 & 0 \end{pmatrix},
+  \qquad
+  K = \begin{pmatrix} -1 & +1 \\ -1 & +1 \end{pmatrix}.
+\]
+观察核 $K$ 的符号：左列为 $-1$，右列为 $+1$，因此每次计算相当于用窗口右列像素之和减去左列像素之和。左上角窗口 $\bigl(\begin{smallmatrix}1 & 3 \\ 1 & 4\end{smallmatrix}\bigr)$ 的 4 步乘累加列于\cref{tab:09-wl-conv-trace}，累加终值 $Y[0,0] = 5$（这里用 $Y$ 表示卷积输出矩阵，与卷积步幅 $S$ 区分开）。
+
+\begin{table}[H]
+\centering\small
+\caption{单通道卷积左上角输出 $Y[0,0]$ 的 4 步乘累加}
+\label{tab:09-wl-conv-trace}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}cccccc@{}}
+\toprule
+步骤 $k$ & 窗口像素 $x_k$ & 核权重 $w_k$ & 乘积 $x_k w_k$ & 累加前 $s_k$ & 累加后 $s_{k+1}$ \\
+\midrule
+$0$ & $1$ & $-1$ & $-1$ & $0$ & $-1$ \\
+$1$ & $3$ & $+1$ & $+3$ & $-1$ & $+2$ \\
+$2$ & $1$ & $-1$ & $-1$ & $+2$ & $+1$ \\
+$3$ & $4$ & $+1$ & $+4$ & $+1$ & $+5$ \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+先别往下翻看完整输出：请自己口算右上角窗口 $\bigl(\begin{smallmatrix}3 & 2 \\ 4 & 1\end{smallmatrix}\bigr)$ 的正负与数值，再算下面两个窗口，记住这 4 个数，稍后对照\cref{fig:09-wl-im2col}与实验二程序输出核对，并思考经 ReLU 置零负数后会剩下哪两个非零项。
+
+把完全相同的 $2\times 2$ 卷积核作用在一张真实灰度照片（Camera 测试图，Lav Varshney 拍摄，CC0 许可\cite{ch9-wl-camera}）上，结果如\cref{fig:09-wl-real-edge}所示。中间子图用红蓝双向色阶表示正负响应：平坦天空与草地左右像素接近，输出接近白色（0）；物体由暗变亮的右侧边界呈红色（正响应），由亮变暗的左侧边界呈蓝色（负响应）。经过右侧的 \texttt{ReLU(Y)} 后，蓝色负响应被裁掉，仅留下红色一侧的轮廓。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/01-workload/real-edge.png}
+  \caption{$2\times 2$ 亮度差卷积核作用于 Camera 灰度图后的卷积输出 $Y$（红正蓝负）与 \texttt{ReLU(Y)} 结果}
+  \label{fig:09-wl-real-edge}
+\end{figure}
+
+\paragraph{第二步：增加第二个输入通道}
+真实图像通常不止一个通道（例如彩色图有 RGB 三个通道，中间特征图可有数十个通道）。保持上面贡献 $+5$ 的通道 0 窗口 $\bigl(\begin{smallmatrix}1 & 3 \\ 1 & 4\end{smallmatrix}\bigr)$ 不变，在同一空间位置叠放通道 1 的窗口 $\bigl(\begin{smallmatrix}1 & 0 \\ 3 & 2\end{smallmatrix}\bigr)$，并给通道 1 也配同一个差分核 $\bigl(\begin{smallmatrix}-1 & +1 \\ -1 & +1\end{smallmatrix}\bigr)$。先算通道 1 的贡献：
+\[
+  1\times(-1) + 0\times(+1) + 3\times(-1) + 2\times(+1) = -2.
+\]
+无偏置时，多输入通道卷积把各通道在同一位置的乘累加结果直接相加，得到单个标量输出 $5 + (-2) = 3$。把这两个通道的窗口按通道顺序拉成一行，得到长度为 8 的行向量 \texttt{[1, 3, 1, 4, 1, 0, 3, 2]}：前 4 个数来自通道 0，后 4 个数来自通道 1；把两组 $2\times 2$ 核权重同样拉成长度为 8 的列向量，求一次长度 8 的点积即可直接算出 3。
+
+\paragraph{第三步：增加输出通道、Im2Col 展开与 GEMM}
+如果不仅想提取竖直边缘，还想同时提取水平边缘，只需再配第二组独立的 $2\times 2\times 2$ 权重（例如两个通道均采用水平差分核 $\bigl(\begin{smallmatrix}-1 & -1 \\ +1 & +1\end{smallmatrix}\bigr)$）。第二组权重滑过整张输入图后，便生成第二张输出特征图；共有 $C_{\text{out}}$ 组权重，就得到 $C_{\text{out}}$ 个输出通道。
+
+现在可以写出一般形式的二维卷积。设输入形状为 $(N, C_{\text{in}}, H, W)$，权重形状为 $(C_{\text{out}}, C_{\text{in}}, K_H, K_W)$，四周补零 $P$、卷积步幅 $S$、膨胀率（dilation）为 1，则单个输出特征图的高与宽为：
+\begin{equation}
+  H_{\text{out}} = \left\lfloor \frac{H + 2P - K_H}{S} \right\rfloor + 1,
+  \qquad
+  W_{\text{out}} = \left\lfloor \frac{W + 2P - K_W}{S} \right\rfloor + 1.
+  \label{eq:09-wl-conv-out}
+\end{equation}
+工程中把标准稠密二维卷积（\texttt{groups=1}、\texttt{dilation=1}）化归为矩阵乘法，分为彼此独立的三步：
+\begin{enumerate}
+  \item \textbf{滑窗展开（Im2Col）}：将输入中每一个跨通道滑窗拉成一维向量，拼成展开矩阵 $A$。PyTorch 的 \lstinline|F.unfold| 默认让\textbf{每一列}对应一个滑窗，输出形状为 $(N, C_{\text{in}}K_H K_W, L)$（$L = H_{\text{out}}W_{\text{out}}$）；在单批情形下调用 \lstinline|.squeeze(0).T| 转置后，才得到\textbf{每一行}对应一个滑窗的矩阵 $A$。
+  \item \textbf{矩阵乘法（GEMM）}：将每组输出通道的权重拉成矩阵 $W$ 的一列，执行一次通用矩阵乘法：
+  \begin{equation}
+    \underbrace{A}_{(N H_{\text{out}} W_{\text{out}})\times (C_{\text{in}} K_H K_W)}
+    \times
+    \underbrace{W}_{(C_{\text{in}} K_H K_W)\times C_{\text{out}}}
+    =
+    \underbrace{Y_{\text{flat}}}_{(N H_{\text{out}} W_{\text{out}})\times C_{\text{out}}}.
+    \label{eq:09-wl-im2col-dim}
+  \end{equation}
+  若卷积层带偏置，就在乘积结果 $Y_{\text{flat}}$ 的每一行上按输出通道加上长度为 $C_{\text{out}}$ 的偏置向量（利用广播）。
+  \item \textbf{排回输出形状（Reshape）}：把二维乘积矩阵还原为四维输出 $(N, C_{\text{out}}, H_{\text{out}}, W_{\text{out}})$。在\cref{lst:09-wl-im2col}的多通道代码中，\lstinline|(A @ W + bias)| 的形状是 $(L, C_{\text{out}})$，先转置为 $(C_{\text{out}}, L)$ 使通道维位于空间维之前，再调用 \lstinline|reshape_as(ref)| 排回 NCHW 形状。
+\end{enumerate}
+
+单通道下的三步过程如\cref{fig:09-wl-im2col}所示：左上角红框窗口经 Im2Col 拉成 $A$ 的第 0 行 \texttt{[1, 3, 1, 4]}，它与列向量 $w$ 点乘只得到左上角单个结果 $5$；四个窗口各占一行拼成 $4\times 4$ 矩阵 $A$ 后，整个 $A$ 与 $4\times 1$ 的 $w$ 做 GEMM 才得到 $4\times 1$ 向量 $y = [5, -4, 3, -5]^T$，再按行排回为 $2\times 2$ 输出矩阵 $Y$（现在可核对第一步你口算的 4 个数）。由\cref{eq:09-wl-im2col-dim}可直接数出该标准稠密二维卷积（不含偏置加法）的总乘累加次数：
+\begin{equation}
+  \mathrm{MAC}_{\text{Conv}}
+  = N \cdot C_{\text{out}} \cdot H_{\text{out}} \cdot W_{\text{out}}
+    \cdot C_{\text{in}} \cdot K_H \cdot K_W.
+  \label{eq:09-wl-conv-mac}
+\end{equation}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=.96\linewidth]{figures/01-workload/conv-im2col.png}
+  \caption{$3\times 3$ 单通道输入与 $2\times 2$ 卷积核：Im2Col 展开、矩阵乘法与输出排回}
+  \label{fig:09-wl-im2col}
+\end{figure}
+
+将下面代码保存为 \texttt{conv\_im2col.py}，依次核对单通道、双输入通道以及多通道在 \texttt{padding=0} 与 \texttt{padding=1} 下的展开倍数（批大小 $N=1$、\texttt{stride=1}、\texttt{dilation=1}）：
+
+\lstinputlisting[language=Python,numbers=none,framexleftmargin=0pt,showspaces=true,literate={\ }{{\char32}}1,caption={实验二：单通道、双通道与多通道 Im2Col 验证（保存为 \texttt{conv\_im2col.py}）},label={lst:09-wl-im2col}]{code/01-workload/conv_im2col.py}
+
+执行 \lstinline|python conv_im2col.py|，得到如下输出：
+
+\medskip\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[numbers=none,framexleftmargin=0pt]
+1) 单通道 Y = [[5.0, -4.0], [3.0, -5.0]] max_err = 0.0
+2) 双通道展开行: [1, 3, 1, 4, 1, 0, 3, 2]
+   双通道输出 = 3.0, F.conv2d = 3.0
+3) 多通道 Im2Col（N=1，stride=1，dilation=1）：
+   padding=0: A=(4, 18), 展开比=72/32=2.25x, max_err=0.00e+00
+   padding=1: A=(16, 18), 展开比=288/32=9.00x, max_err=9.54e-07
+\end{lstlisting}
+\end{minipage}
+
+对 $(1, 2, 4, 4)$ 输入（32 个元素）配 $3\times 3$ 核，由\cref{eq:09-wl-conv-out}可知，不补零时只有 $2\times 2 = 4$ 个滑窗，展开矩阵占 $4\times 18 = 72$ 个元素（展开比 $72/32 = 2.25$）；补零 1 圈时共有 $4\times 4 = 16$ 个滑窗，展开矩阵占 $16\times 18 = 288$ 个元素（展开比 $288/32 = 9.00$）。这里要分清软件展开量与硬件访存量：如果显式在内存中构造展开矩阵，确实会带来多倍存储开销；但成熟的算子库和矩阵加速器常采用隐式 GEMM，由地址生成逻辑在搬运时实时拼接滑窗，因此显式展开后的元素数并不等于硬件实际访问主存的字节数。
+
+\subsection{工作负载估算、实测剖析与屋顶线模型}
+\label{sec:09-wl-analysis}
+
+\subsubsection{给 TinyCNN 算一笔账}
+
+分析一个具体工作负载，动工优化之前先用纸笔估两笔账：要算多少次（计算量），以及最少要搬多少字节（理想数据搬运量）。下面固定一组轻量推理工作负载：两层卷积网络 \texttt{TinyCNN}，输入为单张 $28\times 28$ 单精度浮点灰度图 $(1, 1, 28, 28)$，所有参数与激活均为 FP32（4 字节），网络配置如下：
+\begin{itemize}
+  \item \texttt{Conv1}：$1\to 8$ 通道，$3\times 3$ 核，步幅 1，补零 1，含偏置；输出 $(1, 8, 28, 28)$；
+  \item \texttt{ReLU1} 与 \texttt{AvgPool1}：$2\times 2$ 平均池化，步幅 2；输出 $(1, 8, 14, 14)$；
+  \item \texttt{Conv2}：$8\to 16$ 通道，$3\times 3$ 核，步幅 1，补零 1，含偏置；输出 $(1, 16, 14, 14)$；
+  \item \texttt{ReLU2} 与 \texttt{AvgPool2}：$2\times 2$ 平均池化，步幅 2；输出 $(1, 16, 7, 7)$；
+  \item \texttt{Flatten}：将 $(1, 16, 7, 7)$ 展平为 $(1, 784)$ 的视图；
+  \item \texttt{Linear}：$784\to 10$，含偏置；输出 $(1, 10)$。
+\end{itemize}
+
+以 \texttt{Conv1} 为例算一遍。由\cref{eq:09-wl-conv-mac}，\texttt{Conv1} 的密集 MAC 为 $1\times 8\times 28\times 28\times 1\times 3\times 3 = 56{,}448$，按 1 次 MAC 计 2 次浮点运算，得 $F \approx 112{,}896\text{ FLOP}$。再估理想数据搬运量 $Q$（假设输入、权重、偏置各从主存读一次，输出写回一次）：输入占 $28\times 28 = 784$ 个数，卷积核权重占 $8\times 1\times 3\times 3 = 72$ 个数，偏置占 $8$ 个数，输出占 $8\times 28\times 28 = 6{,}272$ 个数，四项合计 $7{,}136$ 个 FP32 数，乘以 4 字节得 $Q = 28{,}544\text{ B}$。
+
+你算出的 \texttt{Conv1} 流量如果是 $28{,}512\text{ B}$，先别急着重算——它和 $28{,}544\text{ B}$ 只差 32 字节，刚好是 8 个 FP32 数，也就是 8 个输出通道各自共用的一份偏置。算完 $F$ 和 $Q$，两者相除得到\textbf{计算强度}（Arithmetic Intensity）：
+\begin{equation}
+  I = \frac{F}{Q} \quad (\text{单位：FLOP/B}),
+  \label{eq:09-wl-ai}
+\end{equation}
+\cref{eq:09-wl-ai}表示平均每搬运 1 字节数据能支撑多少次浮点运算；代入 \texttt{Conv1}，可得 $I = 112{,}896 / 28{,}544 \approx 3.96\text{ FLOP/B}$。
+
+在看\cref{tab:09-wl-tinycnn}之前，请先用纸笔算出 \texttt{Conv2} 的四项元素数（输入、权重、16 个偏置、输出）、密集 MAC 与计算强度，算完再对照表中该行与节末参考核对检验。
+
+\begin{table}[H]
+\centering\small
+\caption{\texttt{TinyCNN} 单张 $28\times 28$ FP32 图像的逐层估算（理想流量为假设无跨层融合的逐层读写下界）}
+\label{tab:09-wl-tinycnn}
+\begin{tabularx}{\linewidth}{@{}lrrrr@{}}
+\toprule
+网络层 & 输出形状 & 密集 MAC & 理想流量 $Q$（B） & 计算强度 $I$（FLOP/B） \\
+\midrule
+Conv1（$1\to 8$, $3\times 3$） & $(1,8,28,28)$ & 56,448 & 28,544 & 3.96 \\
+ReLU1 & $(1,8,28,28)$ & 0 & 50,176 & 未计 \\
+AvgPool1（$2\times 2$） & $(1,8,14,14)$ & 0 & 31,360 & 未计 \\
+Conv2（$8\to 16$, $3\times 3$） & $(1,16,14,14)$ & 225,792 & 23,488 & 19.23 \\
+ReLU2 & $(1,16,14,14)$ & 0 & 25,088 & 未计 \\
+AvgPool2（$2\times 2$） & $(1,16,7,7)$ & 0 & 15,680 & 未计 \\
+Flatten（View） & $(1,784)$ & 0 & 0 & 不适用 \\
+Linear（$784\to 10$） & $(1,10)$ & 7,840 & 34,576 & 0.45 \\
+\midrule
+合计 & — & 290,080 & 208,912 & — \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+阅读\cref{tab:09-wl-tinycnn}与\cref{fig:09-wl-tinycnn-wl}时需要注意三点口径：第一，“密集 MAC 为 0”不等于没有算术计算——例如 \texttt{AvgPool} 仍要对每个 $2\times 2$ 块做加法和除以 4 的缩放，\texttt{ReLU} 要做比较，因为无法用与乘加统一的口径折算，表中记为“未计”；第二，\texttt{Flatten} 在本例为视图操作，计算量与搬运量均为 0，$0/0$ 无定义，记为“不适用”；第三，\texttt{Linear} 的 $784\times 10 = 7{,}840$ 个 FP32 权重占 $31{,}360\text{ B}$（即 $30.625\text{ KiB}$），加上 10 个偏置（$40\text{ B}$）、784 个输入（$3{,}136\text{ B}$）与 10 个输出（$40\text{ B}$）合计 $34{,}576\text{ B}$。另外，表中理想流量只是假设各层独立读写主存的估算值：若将卷积与随后的 ReLU 融合，理论上可省去两层 ReLU 合计 $75{,}264\text{ B}$（约 $73.5\text{ KiB}$）的中间估算流量，但这属于模型估算，并非实测 DRAM 流量。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/01-workload/tinycnn-workload.png}
+  \caption{\texttt{TinyCNN} 逐层密集 MAC 与理想访存量估算}
+  \label{fig:09-wl-tinycnn-wl}
+\end{figure}
+
+先合上估算表做一个判断：\texttt{Conv2} 的 MAC 是 \texttt{Conv1} 的 4 倍，\texttt{Linear} 只占全部 MAC 的 $2.7\%$，\texttt{AvgPool1} 甚至没有密集乘加。真正跑起来时，\texttt{Conv2} 的耗时是不是差不多等于 \texttt{Conv1} 的 4 倍？\texttt{AvgPool1} 和 \texttt{Linear} 的耗时会不会微不足道？
+
+\subsubsection{用 Profiler 与分层计时检验推测}
+
+把\cref{lst:09-wl-prof}保存为 \texttt{tinycnn\_prof.py}。脚本包含三种观测：单线程、无 Profiler 测各层首轮与 20 次预热后 200 次中位数（用 \lstinline|statistics.median|）；整网预热 20 次后用 PyTorch Profiler\cite{ch9-wl-profiler} 与 \lstinline|record_function| 记录 200 次推理；最后另录单次推理导出 \texttt{tinycnn\_trace.json}。阅读时先看 \texttt{TinyCNN.forward} 的 \lstinline|record_function|，以及后半段分层计时、\lstinline|prof.key_averages()| 与导出轨迹。
+
+\lstinputlisting[language=Python,numbers=none,framexleftmargin=0pt,showspaces=true,literate={\ }{{\char32}}1,caption={实验三（上）：\texttt{TinyCNN} 分层计时与 Profiler 采样（保存为 \texttt{tinycnn\_prof.py}）},label={lst:09-wl-prof}]{code/01-workload/tinycnn_prof.py}
+
+执行 \lstinline|python tinycnn_prof.py|。在一台 Intel Core i7-14700HX（Windows 11，PyTorch 2.9.1+cpu，固定单线程，20 次预热，200 次重复）宿主机上，单层独立计时的输出如下：
+
+\medskip\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[numbers=none,framexleftmargin=0pt]
+1) 分层独立计时（单线程，首轮 vs 预热后 200 次中位数）：
+   Conv1    : 首轮=  440.9 us, 稳态中位=  17.3 us
+   AvgPool1 : 首轮= 1488.7 us, 稳态中位=  16.9 us
+   Conv2    : 首轮=  174.8 us, 稳态中位=  29.9 us
+   Linear   : 首轮= 1483.5 us, 稳态中位=   8.0 us
+\end{lstlisting}
+\end{minipage}
+
+对照前面的估算，有两个明显出乎意料的结果：第一，稳态下 \texttt{Conv2}（$29.9\;\mu\text{s}$）约为 \texttt{Conv1}（$17.3\;\mu\text{s}$）的 1.73 倍（多用约 $73\%$ 的时间），远低于 4 倍的 MAC 之比；第二，没有密集乘加的 \texttt{AvgPool1}（$16.9\;\mu\text{s}$）几乎和做了 56,448 次 MAC 的 \texttt{Conv1}（$17.3\;\mu\text{s}$）一样慢，而仅占 $2.7\%$ MAC 的 \texttt{Linear} 也花了 $8.0\;\mu\text{s}$。同时还能看到，本机四层的首轮耗时都高于稳态中位数，其中 \texttt{Conv2} 约为 $5.8$ 倍，\texttt{Linear} 约为 $185$ 倍，因此评测正常推理性能时必须先预热，再取多次重复的中位数。
+
+再看同一程序采集的 Profiler 统计表（整网先预热 20 次，再记录 200 次前向推理；单次轨迹另录。\cref{tab:09-wl-prof-excerpt}节选了用于分析调用关系与各层占比的关键行，全部事件的 \texttt{Self CPU time total} 为 $82.484\text{ ms}$）。
+
+\begin{table}[H]
+\centering\small
+\caption{实验三 PyTorch Profiler 输出节选（整网预热 20 次后记录 200 次单线程前向推理，按 \texttt{CPU total} 排序）}
+\label{tab:09-wl-prof-excerpt}
+\begin{tabularx}{\linewidth}{@{}lrrrrr@{}}
+\toprule
+算子或标签名 & Self CPU \% & Self CPU & CPU total \% & CPU total & Calls \\
+\midrule
+\texttt{aten::conv2d} & 2.55\% & 2.100 ms & 34.69\% & 28.611 ms & 400 \\
+\texttt{aten::convolution} & 1.94\% & 1.599 ms & 32.14\% & 26.511 ms & 400 \\
+\texttt{aten::\_convolution} & 3.75\% & 3.090 ms & 30.20\% & 24.913 ms & 400 \\
+\texttt{aten::thnn\_conv2d} & 1.44\% & 1.190 ms & 26.46\% & 21.823 ms & 400 \\
+\texttt{aten::\_slow\_conv2d\_forward} & 17.37\% & 14.328 ms & 25.01\% & 20.633 ms & 400 \\
+\texttt{TinyCNN::Conv2} & 7.10\% & 5.859 ms & 24.88\% & 20.524 ms & 200 \\
+\texttt{TinyCNN::Conv1} & 7.66\% & 6.318 ms & 24.57\% & 20.264 ms & 200 \\
+\texttt{TinyCNN::Linear} & 5.54\% & 4.569 ms & 14.23\% & 11.735 ms & 200 \\
+\texttt{TinyCNN::AvgPool1} & 5.85\% & 4.824 ms & 9.70\% & 8.000 ms & 200 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+读懂\cref{tab:09-wl-prof-excerpt}要抓住三个细节：
+\begin{enumerate}
+  \item \textbf{\texttt{Self CPU} 与 \texttt{CPU total} 不可混加}：\texttt{aten::conv2d} 的 \texttt{CPU total} 为 $34.69\%$，但它自身代码只占 $2.55\%$，其余时间花在层层下发的 \texttt{convolution} $\to$ \texttt{\_convolution} $\to$ \texttt{thnn\_conv2d} $\to$ \texttt{\_slow\_conv2d\_forward}（仅此底层内核 \texttt{Self CPU} 即占 $17.37\%$）。父子行的 \texttt{CPU total} 彼此包含，绝不能直接相加。不同平台或 PyTorch 构建版本下发的具体底层内核名称可能不同（例如部分环境会调用 \texttt{mkldnn\_convolution}），无需强求与本机同名。
+  \item \textbf{底层算子汇总与外层具名范围并存}：表中的 \texttt{aten::conv2d} 仍然汇总了全部 400 次卷积调用（200 次推理 $\times$ 2 层卷积）；\lstinline|record_function| 并没有取消这份汇总，而是在外层增加了两个各占 200 次调用的具名范围，得以分别查看 \texttt{TinyCNN::Conv2}（平均 $102.6\;\mu\text{s}$）与 \texttt{TinyCNN::Conv1}（平均 $101.3\;\mu\text{s}$）的整层耗时。对微秒级小网络开启 Profiler 与标签插桩本身会引入可观的记录开销，因而表格中的单次均值明显高于前面未插桩的稳态裸测耗时。
+  \item \textbf{单次时间轴只用来看调用关系}：\cref{fig:09-wl-timeline}将本机导出的单次推理事件按起止时间戳重绘为嵌套视图（数据来自 \texttt{tinycnn\_trace.json}）。红虚框清楚展示了 \texttt{Conv1} 内部的五层父子调用链。有趣的是，在这一单次记录里，\texttt{Conv1} 花了 $380.5\;\mu\text{s}$，比 \texttt{Conv2}（$160.8\;\mu\text{s}$）慢得多——恰好与 200 次统计均值及稳态中位数的排序相反。综上，三种测量各有分工：无 Profiler 的单层独立计时衡量各层冷态与稳态典型耗时；带标签的 200 次整网统计用于观察父子占比与多次平均；单次时间轴只适合看清“谁调用了谁”，不能凭某一次记录断定哪一层长期更慢。
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/01-workload/tinycnn-timeline.png}
+  \caption{由本机 \texttt{tinycnn\_trace.json} 中 \texttt{user\_annotation} 与 \texttt{cpu\_op} 事件按时间戳重绘的单次推理调用层次}
+  \label{fig:09-wl-timeline}
+\end{figure}
+
+\subsubsection{屋顶线（Roofline）模型：解释“算得少却慢”}
+
+为什么 \texttt{AvgPool1}、\texttt{Linear} 和 \texttt{Conv1} 的耗时占比远高于它们的 MAC 占比？除了小算子的软件调度开销外，硬件体系结构给出了一条更根本的约束：算子要跑得快，不仅要有足够的乘加器，还必须把数据及时送进乘加器。
+
+设某硬件平台的峰值浮点算力为 $P_{\text{peak}}$（单位 GFLOP/s），主存持续带宽为 $B_{\text{mem}}$（单位 GB/s）。对于计算强度为 $I = F/Q$（单位 FLOP/B）的算子，每秒至多传输 $B_{\text{mem}}\text{ GB}$，乘以 $I\text{ FLOP/B}$，得到以 GFLOP/s 计的算力上限 $B_{\text{mem}}\cdot I$；同时又不可能超过硬件峰值算力 $P_{\text{peak}}$。把这两道上限取较小值，就得到\textbf{屋顶线（Roofline）模型}\cite{ch9-wl-roofline}：
+\begin{equation}
+  P_{\max}(I) = \min\!\left(P_{\text{peak}},\; B_{\text{mem}} \cdot I\right),
+  \qquad
+  I^* = \frac{P_{\text{peak}}}{B_{\text{mem}}}.
+  \label{eq:09-wl-roofline}
+\end{equation}
+
+在对数坐标的\cref{fig:09-wl-roofline}中，横坐标回答“这个算子每搬 1 字节数据能做几次运算”，纵坐标回答“在示例平台上它理论上最快能跑到多少 GFLOP/s”。以假设平台 $P_{\text{peak}} = 1000\text{ GFLOP/s}$、$B_{\text{mem}} = 50\text{ GB/s}$ 为例，由\cref{eq:09-wl-roofline}算出拐点 $I^* = 1000 / 50 = 20\text{ FLOP/B}$：
+\begin{itemize}
+  \item 代入 \texttt{Conv1}（$I = 3.96\text{ FLOP/B}$）：$B_{\text{mem}}\cdot I = 50 \times 3.96 = 198\text{ GFLOP/s} < 1000\text{ GFLOP/s}$，性能上限被带宽斜坡压在 $198\text{ GFLOP/s}$，处于左侧\textbf{访存受限区}；单批 \texttt{Linear}（$I = 0.45$）上限更低，仅为 $22.5\text{ GFLOP/s}$。
+  \item 代入 $1024\times 1024$ FP32 矩阵乘法（$I \approx 170.7\text{ FLOP/B}$）：$50 \times 170.7 = 8{,}535 > 1000$，性能上限触及水平顶棚 $1000\text{ GFLOP/s}$，处于右侧\textbf{算力受限区}。
+\end{itemize}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=.96\linewidth]{figures/01-workload/roofline.png}
+  \caption{示例平台（峰值算力 $1000\text{ GFLOP/s}$，主存带宽 $50\text{ GB/s}$）的理论屋顶线与算子落点}
+  \label{fig:09-wl-roofline}
+\end{figure}
+
+使用屋顶线模型时有两点需要注意：第一，\cref{fig:09-wl-roofline}中的 $I^*=20\text{ FLOP/B}$ 只是假设平台的教学算例，不能拿它直接诊断前面实测的宿主机 CPU，且高耗时占比本身也不能单独证明主存带宽已经饱和（调度开销、未命中缓存同样会拖慢小算子）；第二，提高计算强度或缩短搬运时间的常见手段包括算子融合（减少中间读写）与低比特量化——例如将 FP32 权重和激活量化为 INT8 时，这两类数据的字节数缩减为原来的 $1/4$（片上累加器通常仍保持更宽位宽如 INT32 以防溢出），同时底层硬件执行的计算单元和平台可用峰值算力（整数 TOPS 相对浮点 GFLOP/s）也会随之改变，屋顶线的斜坡与顶棚需要按新的数据类型重新画定。
+
+\subsubsection{对照实验：普通卷积与逐通道卷积}
+
+轻量视觉模型（如 MobileNet\cite{ch9-wl-mobilenet}）广泛采用\textbf{深度可分离卷积}，它由两步串联组成：先做\textbf{逐通道卷积}（Depthwise Convolution，每个输出通道仅对对应的 1 个输入通道做空间滤波，不再跨通道累加），再接 $1\times 1$ 逐点卷积完成通道混合。可见，单拿逐通道卷积和普通卷积相比，两者的数学功能本就不同；但固定相同的批量 1、空间 $32\times 32$、FP32 与 $3\times 3$ 核（步幅 1、补零 1、无偏置）时，它们构成了一组清晰的“计算量骤降而特征图流量几乎不变”的对照。
+
+将\cref{lst:09-wl-dw}保存为 \texttt{depthwise\_bench.py} 并运行；计时区外的 \lstinline|costs(op, x)| 根据无偏置卷积的实际形状与分组数实时算出 MAC 与理想字节数。动手之前先做个判断：如果把代码中的通道数 \lstinline|channels| 从 32 减到 16，两种卷积的 MAC 都会减半吗？请先在纸上写下“每种卷积计算 1 个输出通道时，分别要累加多少个输入通道”，再带着结论去运行核对。
+
+\newpage
+\lstinputlisting[language=Python,numbers=none,framexleftmargin=0pt,showspaces=true,literate={\ }{{\char32}}1,caption={实验三（下）：普通卷积与逐通道卷积的耗时对照（保存为 \texttt{depthwise\_bench.py}）},label={lst:09-wl-dw}]{code/01-workload/depthwise_bench.py}
+
+在同一台单线程宿主机上（30 次预热、300 次重复，样本中位数），\lstinline|channels = 32| 的实测输出如下，比例对比如\cref{fig:09-wl-dw}所示：
+
+\medskip\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[numbers=none,framexleftmargin=0pt]
+通道数 = 32（输入 1x32x32x32，3x3 核，无偏置）
+普通卷积  : MAC=9,437,184, 理想流量=299,008 B, 中位=293.9 us
+逐通道卷积: MAC=  294,912, 理想流量=263,296 B, 中位=97.5 us
+MAC 之比 = 32.0x, 流量比例 = 88.1%, 中位耗时比 = 3.01x
+\end{lstlisting}
+\end{minipage}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=.76\linewidth]{figures/01-workload/depthwise-bench.png}
+  \caption{$(1,32,32,32)$ 输入、$3\times 3$ 核下普通卷积与逐通道卷积的理论计算量、理想流量与本机中位耗时比例}
+  \label{fig:09-wl-dw}
+\end{figure}
+
+逐通道卷积省下了大部分乘加，但输入和输出仍各占 $128\text{ KiB}$。与普通卷积相比，乘加次数只剩 $3.1\%$，理想搬运量仍有 $88.1\%$，这台机器上的中位耗时还剩 $33.2\%$（计算强度由 $63.1$ 降至 $2.24\text{ FLOP/B}$）。
+
+现在把代码中的 \lstinline|channels = 32| 改成 \lstinline|16| 重新运行，核对前面的判断：普通卷积的输入和输出通道同时减半，MAC 变为原来的 $1/4$（$2{,}359{,}296$）；逐通道卷积每个输出始终只看对应的 1 个输入通道，MAC 才是原来的 $1/2$（$147{,}456$），两者 MAC 之比随之从 32 变为 16（理想流量 $140{,}288$ 对 $131{,}648\text{ B}$，本机中位耗时 $107.7\;\mu\text{s}$ 对 $82.6\;\mu\text{s}$，比值 $1.30\times$）。
+
+\newpage
+\subsection{回到开头的问题：排错、访存优化与脉动阵列}
+\label{sec:09-wl-opt-hw}
+
+\subsubsection{同一组矩阵，为什么第二次结果变了？}
+
+回到开篇的矩阵乘法：将\cref{lst:09-wl-mmbug}保存为 \texttt{mm\_bug.c}，用三版 $2\times 2$ 实现计算前文的 $A = \bigl(\begin{smallmatrix}1 & 2 \\ 3 & 4\end{smallmatrix}\bigr)$ 与 $B = \bigl(\begin{smallmatrix}5 & 6 \\ 7 & 8\end{smallmatrix}\bigr)$（左上角正确结果应为 19）：
+
+\lstinputlisting[language=C,numbers=none,framexleftmargin=0pt,showspaces=true,literate={\ }{{\char32}}1,caption={实验四（上）：三版 $2\times 2$ 矩阵乘法测试（保存为 \texttt{mm\_bug.c}）},label={lst:09-wl-mmbug}]{code/01-workload/mm_bug.c}
+
+用 \lstinline|gcc -std=c99 -O3 mm_bug.c -o mm_bug && ./mm_bug| 编译运行，屏幕打印：
+
+\medskip\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[numbers=none,framexleftmargin=0pt]
+mm_ijk2     -> C[0]=19
+mm_ikj2     -> C[0]=38
+mm_ijk_acc2 -> C[0]=57
+\end{lstlisting}
+\end{minipage}
+
+同样算 $1\times 5 + 2\times 7$，为什么后面两次成了 38 和 57？留意第一个函数 \lstinline|mm_ijk2| 与第三个函数 \lstinline|mm_ijk_acc2| 的循环顺序完全相同（都是 \texttt{i -> j -> k}），只是写回 \texttt{C} 的方式不同。先做个判断：如果调换第一个和第三个函数的调用顺序，三次打印的 \texttt{C[0]} 各是多少？
+
+带着预测按三步排查：第一，在第二次调用之前加一行 \lstinline|printf| 打印入口处的 \texttt{C[0]}，会看到它在进入 \lstinline|mm_ikj2| 时已经是 19 而不是 0；第二，对照三个函数写回 \texttt{C} 的语句——\lstinline|mm_ijk2| 先用局部变量 \texttt{sum} 求和再以 \texttt{=} 直接覆盖，而 \lstinline|mm_ikj2| 与 \lstinline|mm_ijk_acc2| 都以 \texttt{+=} 在旧值上累加（这正是开篇两段写法埋下的差异），动手调换第一与第三次调用可核对输出变为 \texttt{19, 38, 19}，核对后再还原调用顺序；第三，包含 \lstinline|<string.h>|，在每次调用累加型实现前加上 \lstinline|memset(C, 0, sizeof(C));| 重新编译运行，确认三行输出变为 \texttt{19, 19, 19}。真正的分块实现留到下面的\cref{lst:09-wl-mmbench}展开；正式测速时，每次调用前都必须清零输出数组，并明确说明清零是否计入耗时。
+
+\subsubsection{循环重排与分块：访问路径与实测对比}
+
+修正清零问题后，来看正式测速程序 \texttt{mm\_bench.c}。它包含完整的三个通用版本：\texttt{mm\_ijk}、\texttt{mm\_ikj}，以及外层按 \texttt{ii -> jj -> kk} 遍历的分块版本 \texttt{mm\_tiled}。先对照\cref{fig:09-wl-tiling}追踪访问路径：
+\begin{itemize}
+  \item \textbf{\texttt{ijk}}：内层递增 $k$，读取 \texttt{B[k*n+j]} 时每次地址跳跃 $4n$ 字节。注意不要把示意图里的偏移直接等同于缓存缺失：\cref{fig:09-wl-tiling}左图的 $4\times 4$ FP32 矩阵总共只有 $64\text{ B}$，若首地址按 $64\text{ B}$ 对齐，沿图中标红的第 1 列（零起始下标 $j = 1$）访问偏移 $+4, +20, +36, +52\text{ B}$，它们都落在同一条 $64\text{ B}$ 缓存行内。但当规模放大到 $n = 512$ 时，相邻两行地址相距 $2048\text{ B}$，固定一列沿 $k$ 递增时相邻读取落在不同缓存行；随着矩阵增大，旧缓存行在被下一列复用前更容易遭到替换，空间局部性明显逊于按行顺序读取。
+  \item \textbf{\texttt{ikj}}：内层递增 $j$，将 \texttt{A[i*n+k]} 保持在标量寄存器中，顺序读写连续的 \texttt{B[k*n+j]} 与 \texttt{C[i*n+j]}（每次仅前进 4 B），充分沿同一条缓存行顺序消费数据。连续最内层 \texttt{j} 循环也为 \texttt{-O3} 自动向量化创造了条件（但是否真正生成了 SIMD 向量指令，仍需结合汇编或编译器优化报告确认）。
+  \item \textbf{分块（外层 \texttt{ii -> jj -> kk}）}：如\cref{fig:09-wl-tiling}右图所示，先固定输出矩阵 $C$ 的一个 $\text{tile}\times\text{tile}$ 子块，再沿归约维度 \texttt{kk} 依次取对应的 $A$ 子块和 $B$ 子块反复累加到同一个 $C$ 子块中，内层仍保持 \texttt{i -> k -> j} 连续访问。在通用 CPU 上，软件循环次序并不能强制保证某个子块始终驻留在高速缓存里（硬件替换策略仍会介入）。
+\end{itemize}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=.90\linewidth]{figures/01-workload/loop-tiling.png}
+  \caption{$4\times 4$ FP32 矩阵 $B$ 在 \texttt{ijk}/\texttt{ikj} 下的字节访问顺序（左）与外层 \texttt{ii -> jj -> kk} 分块示意（右）}
+  \label{fig:09-wl-tiling}
+\end{figure}
+
+读\cref{lst:09-wl-mmbench}之前，先在纸上处理一个边界：如果矩阵边长 $N = 127$，把 $0\dots 126$ 这 127 个下标按 64 个一组分开，第一组是 $0\dots 63$，第二组从 64 开始，它的最后一个有效下标是多少？带着这个数去代码里找 \lstinline|min_int| 的作用。将\cref{lst:09-wl-mmbench}保存为 \texttt{mm\_bench.c}：先看 \texttt{bench\_mode} 怎样测一种写法——每轮先清零，算完就停表，再检查误差；\texttt{main} 收齐五种写法的结果，最后由 \texttt{print\_row} 计算两列加速比。默认运行 $N=256$，也可用命令行参数测 $127$、$512$、$1000$、$1024$，并以容差 \texttt{tol = 1e-4 * n} 校验全部元素：
+
+\lstinputlisting[language=C,numbers=none,framexleftmargin=0pt,showspaces=true,literate={\ }{{\char32}}1,caption={实验四（下）：矩阵乘法循环重排与 \texttt{ii->jj->kk} 分块测速（保存为 \texttt{mm\_bench.c}）},label={lst:09-wl-mmbench}]{code/01-workload/mm_bench.c}
+
+用 \lstinline|gcc -std=c99 -O3 mm_bench.c -o mm_bench| 编译后，依次以默认尺寸（256）及命令行参数 \texttt{127}、\texttt{512}、\texttt{1000}、\texttt{1024} 运行（例如 \lstinline|./mm_bench 512|）。\cref{tab:09-wl-mm-bench}与\cref{fig:09-wl-mm-bench}汇总了本机（Intel Core i7-14700HX，L3 缓存 33 MiB，GCC 8.1.0 \texttt{-std=c99 -O3}，单线程，1 次预热，5 次中位数，逐轮清零与误差校验均在计时区外）的实测结果，所有模式下最大误差均为 \texttt{0.00e+00}（全部通过容差校验）。
+
+\begin{table}[H]
+\centering\small
+\caption{\texttt{mm\_bench.c} 在不同尺寸下的本机中位耗时（ms）与分步加速比（GCC 8.1.0 \texttt{-O3}，单线程）}
+\label{tab:09-wl-mm-bench}
+\begin{tabularx}{\linewidth}{@{}lrrrrrrr@{}}
+\toprule
+尺寸 $N$ & \texttt{ijk} & \texttt{ikj} & \texttt{tile32} & \texttt{tile64} & \texttt{tile128} & \texttt{ikj} 较 \texttt{ijk} & \texttt{tile128} 较 \texttt{ikj} \\
+\midrule
+127 & 1.18 & 0.44 & 0.45 & 0.45 & 0.45 & $2.68\times$ & $0.98\times$ \\
+256 & 14.11 & 3.64 & 3.63 & 3.56 & 3.47 & $3.88\times$ & $1.05\times$ \\
+512 & 108.30 & 30.55 & 34.64 & 28.62 & 27.75 & $3.54\times$ & $1.10\times$ \\
+1000 & 826.75 & 224.86 & 230.78 & 219.28 & 219.08 & $3.68\times$ & $1.03\times$ \\
+1024 & 3994.06 & 243.24 & 301.01 & 244.45 & 250.89 & $16.42\times$ & $0.97\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/01-workload/matmul-bench.png}
+  \caption{\texttt{mm\_bench.c} 在 $N=512$ 的各实现耗时（左）与相邻尺寸 $N=1000$、$1024$ 的实测对照（右）}
+  \label{fig:09-wl-mm-bench}
+\end{figure}
+
+分开比较每一步的新增收益，可以看到两条值得注意的现象：
+\begin{enumerate}
+  \item \textbf{主要收益来自循环重排 \texttt{ijk} $\to$ \texttt{ikj}}：在 $N=127$、$256$、$512$、$1000$ 上，\texttt{ikj} 相对 \texttt{ijk} 稳定快 $2.68\times$ 至 $3.88\times$；按行连续访问改善了缓存行利用，也可能受益于编译器对最内层连续循环的自动向量化（但是否实际生成了向量指令，仍需结合汇编或编译优化报告确认）。对比 $N=1000$ 与 $N=1024$ 更能看出访存布局的敏感性：尺寸仅增加 $2.4\%$（MAC 增加约 $7.4\%$），\texttt{ikj} 耗时从 $224.86\text{ ms}$ 增至 $243.24\text{ ms}$，而 \texttt{ijk} 却从 $826.75\text{ ms}$ 暴涨至 $3994.06\text{ ms}$（慢了约 $4.83$ 倍），使 \texttt{ikj} 相对 \texttt{ijk} 的加速比跳升至 $16.42\times$（程序输出中 \texttt{ijk} 相对 \texttt{ikj} 约 $0.06\times$）。这种 2 的幂次行跨度（$1024\times 4 = 4096\text{ B}$）下的急剧退化，提示缓存组相联映射效应可能介入，但确定归因仍需结合硬件性能计数器验证。
+  \item \textbf{软件分块相对 \texttt{ikj} 的效果随尺寸与块大小而变}：把目光停在 $N=512$ 与 $N=1024$ 两行。在 $N=512$ 上，\texttt{ikj} 耗时 $30.55\text{ ms}$，分块到 \texttt{tile64} 与 \texttt{tile128} 分别降至 $28.62\text{ ms}$ 和 $27.75\text{ ms}$（比 \texttt{ikj} 快约 $7\%$ 至 $10\%$），但较小的 \texttt{tile32} 却升至 $34.64\text{ ms}$；到了 $N=1024$，\texttt{tile64}（$244.45\text{ ms}$）与 \texttt{ikj}（$243.24\text{ ms}$）几乎打平，\texttt{tile128} 反而升至 $250.89\text{ ms}$（比直接用 \texttt{ikj} 多约 $3.1\%$），\texttt{tile32} 则慢至 $301.01\text{ ms}$；而在 $N=127$ 上，三种分块（均约 $0.45\text{ ms}$）都没有跑过 \texttt{ikj}（$0.44\text{ ms}$）。对 $N\le 1024$，三个 FP32 矩阵合计不超过 $12\text{ MiB}$，尚未超出本机 $33\text{ MiB}$ L3 缓存。换一台缓存容量、预取器或编译器不同的机器，哪一种块大小会赢？
+\end{enumerate}
+
+换一个片上容量受限的场景，分块的必要性就会立刻显现。假设某块片上高速存储目前只有 $32\text{ KiB}$ 可用空间，需要在其中同时放进 $A$、$B$、$C$ 各一个等大的 FP32 方块（暂不考虑双缓冲）。先算一算：若方块边长取 $32$，三个块共占 $3\times 32\times 32\times 4 = 12{,}288\text{ B}$（$12\text{ KiB}$）；若边长取 $64$，则需 $3\times 64\times 64\times 4 = 49{,}152\text{ B}$（$48\text{ KiB}$）。显然只有边长 $32$ 的方案放得下，边长 $64$ 已经超出可用空间。注意，前面 C 代码里的 \texttt{mm\_tiled} 只是在通用 CPU 上改变了循环访问顺序，由硬件缓存自动管理数据，并未执行显式片上搬运；到了\cref{sec:08-ai-accelerator-03}要介绍的 Gemmini 矩阵加速器中，大矩阵装不进片上存储时，才会借鉴分块切分任务，由搬运指令显式按块搬入，并用软件可直接寻址的\textbf{暂存存储器}（Scratchpad，简称 SP）与高位宽\textbf{累加器存储器}（Accumulator，简称 ACC）分别管理输入块与部分和块。
+
+\subsubsection{让多个乘加器共用数据：处理单元与脉动阵列}
+
+子块已经按容量搬进片上存储，下一个问题是：怎样让读入片上的同一个元素供给多个乘加器使用，而不必给每个乘加器都单独拉一对存储读端口？如果把 $N\times N$ 个乘加器并行摆上芯片，且每个单元每拍都直接去片上存储读两个操作数，就需要 $2N^2$ 个并发读端口——当 $N=16$ 时就是每拍 512 次读取，物理布线与存储体端口开销难以承受。
+
+\textbf{脉动阵列}（Systolic Array）\cite{ch9-wl-eyeriss,ch9-wl-gemmini}用邻居接力解决了这个问题。它由规则排列的\textbf{处理单元}（Processing Element，简称 PE）构成。\cref{fig:09-wl-pe}画出了\textbf{输出驻留}（Output Stationary，简称 OS）模式下单个 PE 的内部通路：操作数 $a$ 从左侧进入、$b$ 从上方进入，两者相乘后与本地累加器寄存器 \texttt{Acc} 中的部分和相加并写回 \texttt{Acc}；同时，$a$ 经寄存器 \texttt{R} 延迟一拍向右传递给右侧相邻 PE，$b$ 经寄存器 \texttt{R} 延迟一拍向下传递给下方相邻 PE，方向与随后的\cref{fig:09-wl-systolic}完全一致。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  op/.style={draw=Brand, fill=white, circle, minimum size=7.2mm, inner sep=0pt, font=\bfseries},
+  reg/.style={draw=Accent, fill=Accent!12, rounded corners=1.5pt, minimum width=12mm, minimum height=7.2mm, font=\ttfamily\small\bfseries, text=Brand},
+  dreg/.style={draw=Brand!75, fill=white, rounded corners=1pt, minimum width=6.2mm, minimum height=5.6mm, font=\ttfamily\footnotesize\bfseries, text=Brand},
+  arr/.style={-{Stealth[length=4.5pt]}, thick, Brand!80}
+]
+  % PE body
+  \draw[draw=Muted, rounded corners=3pt, fill=Panel] (-0.5,-2.05) rectangle (6.2,1.65);
+
+  % Horizontal path for a: left -> right through R
+  \node[dreg] (ra) at (4.85, 1.05) {R};
+  \draw[arr] (-1.45, 1.05) node[left, font=\ttfamily\small] {a} -- (ra.west);
+  \draw[arr] (ra.east) -- (7.25, 1.05) node[right, font=\footnotesize\sffamily, text=Muted] {向右传递 $a$};
+
+  % Vertical path for b: top -> bottom through R
+  \node[dreg] (rb) at (0.35, -1.35) {R};
+  \draw[arr] (0.35, 2.35) node[above, font=\ttfamily\small] {b} -- (rb.north);
+  \draw[arr] (rb.south) -- (0.35, -2.75) node[below, font=\footnotesize\sffamily, text=Muted] {向下传递 $b$};
+
+  % MAC datapath inside PE
+  \node[op] (mul) at (1.85, -0.05) {$\times$};
+  \node[op] (add) at (3.35, -0.05) {$+$};
+  \node[reg] (acc) at (5.05, -0.05) {Acc};
+
+  % Tap dots and connections into multiplier
+  \fill[Brand!80] (1.15, 1.05) circle (1.4pt);
+  \draw[arr] (1.15, 1.05) |- (mul.155);
+  \fill[Brand!80] (0.35, -0.35) circle (1.4pt);
+  \draw[arr] (0.35, -0.35) -- (mul.205);
+
+  \draw[arr] (mul) -- (add);
+  \draw[arr] (add) -- (acc);
+  \draw[arr, Accent] (acc.south) -- ++(0,-0.85) -| (add.south);
+\end{tikzpicture}
+\caption{输出驻留（OS）模式下单个处理单元（PE）的内部通路（\texttt{R} 表示寄存一拍）}
+\label{fig:09-wl-pe}
+\end{figure}
+
+现在用前文手算的 $2\times 2$ 矩阵 $A = \bigl(\begin{smallmatrix}1 & 2 \\ 3 & 4\end{smallmatrix}\bigr)$、$B = \bigl(\begin{smallmatrix}5 & 6 \\ 7 & 8\end{smallmatrix}\bigr)$ 在 $2\times 2$ OS 脉动阵列上逐拍推演。先明确三条约定：
+\begin{enumerate}
+  \item 所有 PE 的部分和初值均为 $s = 0$，计算期间部分和始终留在各自 PE 内更新；
+  \item $A$ 的各行从左边界送入并每拍向右转发一格，$B$ 的各列从上边界送入并每拍向下转发一格；
+  \item 为使 $A_{ik}$ 与 $B_{kj}$ 在 $\mathrm{PE}(i,j)$ 恰好同拍相遇，第 1 行（$A$）和第 1 列（$B$）的边界输入均比第 0 行、第 0 列晚 1 拍送入（错拍输入）。
+\end{enumerate}
+
+四拍演化如\cref{fig:09-wl-systolic}所示（实线粗框与浅底表示本拍正在做有效乘加的 PE，虚线细框表示等待或已完成计算的 PE）：
+\begin{itemize}
+  \item \textbf{第 0 拍（1 个 PE 有效）}：仅 $\mathrm{PE}(0,0)$ 收到 $1$ 和 $5$，算出 $s = 0 + 1\times 5 = 5$；其余 3 个 PE 等待。
+  \item \textbf{第 1 拍（3 个 PE 有效）}：上一拍的 $1$ 向右传到 $\mathrm{PE}(0,1)$、$5$ 向下传到 $\mathrm{PE}(1,0)$；同时左边界送入 $2$（第 0 行）和 $3$（第 1 行），上边界送入 $7$（第 0 列）和 $6$（第 1 列）。此时 $\mathrm{PE}(0,0)$ 算出 $5 + 2\times 7 = 19$（$C_{00}$ 完成），$\mathrm{PE}(0,1)$ 算出 $1\times 6 = 6$，$\mathrm{PE}(1,0)$ 算出 $3\times 5 = 15$。
+  \item \textbf{第 2 拍（3 个 PE 有效）}：数据继续向右、向下接力，同时送入 $4$ 和 $8$。$\mathrm{PE}(0,1)$ 完成 $6 + 2\times 8 = 22$，$\mathrm{PE}(1,0)$ 完成 $15 + 4\times 7 = 43$，$\mathrm{PE}(1,1)$ 算出首项 $3\times 6 = 18$。
+  \item \textbf{第 3 拍（1 个 PE 有效）}：$\mathrm{PE}(1,1)$ 收到转发来的 $4$ 和 $8$，完成 $18 + 4\times 8 = 50$，四个结果 $\bigl(\begin{smallmatrix}19 & 22 \\ 43 & 50\end{smallmatrix}\bigr)$ 全部就绪。
+\end{itemize}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\linewidth]{figures/01-workload/systolic-4cycles.png}
+  \caption{$2\times 2$ 输出驻留（OS）脉动阵列计算 $A\times B$ 的四拍过程（粗实框为活动单元，虚框为等待或已完成单元）}
+  \label{fig:09-wl-systolic}
+\end{figure}
+
+数一下效率与带宽：四拍内各拍有效乘加数依次为 $1, 3, 3, 1$，合计 8 次，占 $4\times 4 = 16$ 个 $\text{PE}\cdot\text{拍}$ 的 $8/16 = 50\%$（其余时间用于填充与排空；连续流式送入多块矩阵时，填充和排空开销会被分摊）。再看边界带宽：在“每拍每个 PE 完成 1 次乘加、满载工作”的假设下，$N\times N$ 脉动阵列每拍只需从左边界和上边界共读入 $2N$ 个操作数，而 $N^2$ 个互不共享数据的独立乘加器每拍需要直接读取 $2N^2$ 个操作数，入口带宽需求降为后者的 $2N / (2N^2) = 1/N$（$16\times 16$ 阵列即为 $1/16$）。
+
+除了把部分和留在 PE 内的 OS 模式，另一种常见数据流是\textbf{权重驻留}（Weight Stationary，简称 WS）：先把权重矩阵 $B$ 预先装载并固定在各 PE 内部——$\mathrm{PE}(0,0)$ 驻留 $5$、$\mathrm{PE}(1,0)$ 驻留 $7$、$\mathrm{PE}(0,1)$ 驻留 $6$、$\mathrm{PE}(1,1)$ 驻留 $8$；计算时输入 $A$ 沿行向右流动，部分和则沿列向下逐级累加。以计算 $C_{00}=19$ 为例：第 0 拍 $\mathrm{PE}(0,0)$ 收到 $A_{00}=1$ 和上方初始部分和 $0$，算出 $0 + 1\times 5 = 5$ 并向下传给 $\mathrm{PE}(1,0)$；第 1 拍 $\mathrm{PE}(1,0)$ 收到错拍送入的 $A_{01}=2$ 与上方传来的部分和 $5$，算出 $5 + 2\times 7 = 19$ 输出。读者可以趁热顺着第 1 列推演一遍 $C_{01}=22$ 怎样由 $\mathrm{PE}(0,1)$ 传给 $\mathrm{PE}(1,1)$ 合成，核对思路可参考节末练习。
+
+\subsection{选读：从一次一行到多行——注意力与大语言模型}
+\label{sec:09-wl-llm}
+
+前面分析的都是图像卷积与常规矩阵乘法。大语言模型普遍基于 Transformer 架构\cite{ch9-wl-transformer}，其核心运算包括线性投影与缩放点积注意力：
+\begin{equation}
+  \operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{Q K^T}{\sqrt{d_k}}\right) V,
+  \label{eq:09-wl-attn}
+\end{equation}
+其中 $Q, K, V \in \mathbb{R}^{L\times d_k}$ 对应长度为 $L$ 的词元（Token）序列。用本节“数据复用”的眼光即可看清大语言模型推理的两个阶段差异。
+
+固定同一块半精度（FP16，每元素 2 字节）大权重矩阵 $W \in \mathbb{R}^{d\times d}$（体积 $2d^2\text{ B}$）：
+\begin{itemize}
+  \item \textbf{单请求逐词生成（Decode）}：每步只新生成 1 个词元，输入只有 $M=1$ 行，线性投影退化为矩阵向量乘法（GEMV）。计算量为 $d^2\text{ MAC} = 2d^2\text{ FLOP}$；在单请求、无跨请求批量复用、大权重矩阵读取占主导且每个权重从主存只读一次的条件下，理想搬运量约为 $2d^2\text{ B}$，此时该单次大矩阵向量乘法的计算强度仅约 $2d^2 / (2d^2) = 1\text{ FLOP/B}$（即 $0.5\text{ MAC/B}$）。注意这只是权重主导的单个 FP16 GEMV 的估算，并非整个解码阶段的固定常数——解码时还需从主存读出历史词元的键值缓存（KV Cache）；在上述单请求条件下，整体通常受限于主存带宽（若扩大批大小或使用小模型，瓶颈位置会随之变化）。
+  \item \textbf{提示词预填充（Prefill）}：一次并行送入 $L$ 行提示词，权重矩阵 $W$ 的元素个数不变；若假定每个权重只从主存读入一次，计算量放大 $L$ 倍而理想权重流量几乎不变（实际流量仍取决于缓存与实现），计算强度大幅提高，转而偏向算力受限。
+\end{itemize}
+
+在\cref{eq:09-wl-attn}的注意力计算中，若朴素地先算出 $L\times L$ 得分矩阵并写回主存，再做多趟 Softmax 扫描并读回与 $V$ 相乘，长序列下的 $O(L^2)$ 中间读写会迅速成为瓶颈。FlashAttention\cite{ch9-wl-flash}采用的正是本节已介绍的\textbf{分块与算子融合}思路：将 $Q, K, V$ 切块载入片上高速存储，在片上边计算局部 $QK^T$ 边在线更新 Softmax 归约量与输出部分和，避免将完整的 $L\times L$ 中间矩阵写回片外主存。
+
+回看前文，无论是图像卷积、全连接层还是注意力机制，它们对底层硬件的诉求都汇集到了同一处：按块搬运数据、在片上暂存输入与部分和，并让规则排列的处理单元接力复用读入的数据。下一节（\cref{sec:08-ai-accelerator-03}）便以开源矩阵加速器 Gemmini 为例，进入真实的片上存储、DMA 搬运与脉动阵列硬件仿真。
+
+\subsection{练习与实验核对}
+\label{sec:09-wl-exercises}
+
+\begin{enumerate}
+  \item \textbf{主存行距与越界推演}　设一个形状为 $(4, 8)$ 的 FP32 矩阵按行主序连续存放在主存中，行下标依次为 $i = 0, 1, 2, 3$。
+  \begin{enumerate}
+    \item 该矩阵正确的主存行距是多少字节？
+    \item 若某次 DMA 搬运误将主存行距设为 64 字节，搬入目标的第 2 行（即下标 $i=1$ 的那一行）起点会落到原矩阵的哪一行（写出原下标 $i$）？如果继续搬运第 3、4 行（$i=2, 3$），还会发生什么问题？（请用纸笔推演，不要实际构造越界读取。）
+  \end{enumerate}
+
+  \item \textbf{定位首次分歧}　结合\cref{lst:09-wl-mmbug}的 \texttt{19, 38, 57} 现象思考以下两种错误：
+  \begin{enumerate}
+    \item 设 $4\times 4$ 输出数组 \texttt{C} 原本每个元素都存着 1；若在 \texttt{mm\_tiled} 调用前只把矩阵 \texttt{C} 的左上角 $2\times 2$ 子块清零而忘了清零其余 12 个元素，运行 $4\times 4$ 矩阵乘法后，哪些位置结果仍然正确、哪些位置一定出现偏差（偏差是多少）？
+    \item 若在\cref{lst:09-wl-im2col}的多通道代码中只运行 \texttt{pad = 1} 这一轮，且漏写了 \lstinline|F.unfold| 之后的转置 \lstinline|.T|，直接拿 \texttt{(18, 16)} 矩阵去乘 \texttt{(18, 4)} 权重矩阵，程序会给出错误数值还是直接报维度错误？若按原循环从 \texttt{pad = 0} 开始运行，又会在哪一轮报错？乘积的行和列各代表什么？根据这个意思判断该转置哪个矩阵，并说明怎样检查计算结果。
+  \end{enumerate}
+
+  \item \textbf{设计区分假设的对照实验}　下面任选一题在本机修改书中代码完成验证（评价标准是能否观察并解释相对趋势，而非复刻本机绝对毫秒数）：
+  \begin{enumerate}
+    \item 运行 \texttt{mm\_bench.c}，比较 $N=1000$、$1024$ 与 $1028$ 三组耗时除以 $N^3$ 后的结果。$N=1024$ 时，\texttt{ijk} 是否比两侧都慢？\texttt{ikj} 也有这个现象吗？这些数据支持哪种猜测，还缺什么证据？（不同机器可能测到不同趋势，请按本机实测分析。）
+    \item 基于 \texttt{tinycnn\_prof.py} 新建独立脚本：在新进程里、不做任何预热和性能分析之前，运行一条不带 Profiler 的完整前向路径，在同一轮推理中分别计时 \texttt{Conv1} 与 \texttt{Conv2}（计时区间排除中间的 \texttt{ReLU} 和 \texttt{AvgPool}）。先记录前 5 轮，再预热 20 轮、连续测量 200 轮。对每轮计算差值 $d = t_{\text{Conv1}} - t_{\text{Conv2}}$，报告预热后 200 轮中 $d$ 的中位数以及 $d > 0$ 出现的次数，解释“某一轮更慢”与“多数轮更慢”有什么区别（不同机器上排序可能不同）。
+  \end{enumerate}
+
+  \item \textbf{权重驻留（WS）手算接力}　沿用\cref{sec:09-wl-opt-hw}末尾的 WS 约定（$B=\bigl(\begin{smallmatrix}5&6\\7&8\end{smallmatrix}\bigr)$ 驻留于四个 PE，已知 $C_{00}=19$ 的传递路径），写出第 1、2 拍计算 $C_{01}=22$ 时，$\mathrm{PE}(0,1)$ 与 $\mathrm{PE}(1,1)$ 各自收到的横向输入、上方部分和以及向下输出的部分和。
+
+  \item \textbf{展开比与是否复制}　对于步幅为 1、不补零的 $1\times 1$ 卷积，Im2Col 展开后矩阵的元素总数与展开前输入张量的元素总数之比是多少？只看这个比值，能否判断程序在底层有没有真的复制数据？如果不能，怎样借助实验一的方法实际检验？
+\end{enumerate}
+
+\newpage
+\paragraph{参考核对}
+\begin{itemize}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+  \item \textbf{正文 \texttt{Conv2} 估算}：输入 $8\times 14\times 14 = 1{,}568$、权重 $16\times 8\times 3\times 3 = 1{,}152$、偏置 $16$、输出 $16\times 14\times 14 = 3{,}136$，共 $5{,}872$ 个 FP32 数（$23{,}488\text{ B}$），MAC 为 $225{,}792$，$I \approx 19.23\text{ FLOP/B}$。
+  \item \textbf{第 1 题}：正确行距 $32\text{ B}$；错设 $64\text{ B}$ 时目标行下标 $1$ 落到原行下标 $2$，后续两行超出该 $128\text{ B}$ 矩阵末尾造成越界读。
+  \item \textbf{第 2(a) 题}：仅左上角 $2\times 2$ 子块（$0\le i,j < 2$）结果正确；其余 12 个位置因在初值 1 上累加，均比正确值多出 1。
+  \item \textbf{第 2(b) 题}：记还没转置的展开矩阵为 $U$。它的每一列是一个窗口，形状为 $(18, L)$。权重矩阵 $W$ 的每一列对应一个输出通道，形状为 $(18, 4)$。直接计算 \lstinline|U @ W|，在 \texttt{pad = 1} 时内维为 16 和 18，程序会报错。按原循环运行，第一轮 \texttt{pad = 0} 就会报错，此时内维为 4 和 18。
+
+  我们希望结果的第 $i$ 行、第 $j$ 列表示第 $i$ 个窗口与第 $j$ 个卷积核的点积。因此要把窗口排成行，写成 \lstinline|A = U.T|，再算 \lstinline|A @ W|，得到 $(L, 4)$。最后按\cref{lst:09-wl-im2col}加偏置、排回输出形状，与 \lstinline|F.conv2d| 的结果逐元素比较。
+  \item \textbf{第 4 题}：第 1 拍 $\mathrm{PE}(0,1)$ 收到向右传来的 $A_{00}=1$ 与上方初值 $0$，算出 $6$ 下传；第 2 拍 $\mathrm{PE}(1,1)$ 收到 $A_{01}=2$ 与部分和 $6$，算出 $6 + 2\times 8 = 22$。
+  \item \textbf{第 5 题}：展开比为 $1$；元素总数不变既可能是零拷贝视图，也可能是发生内存重排的新缓冲区，可通过修改原张量元素观察展开结果是否同步变化来判断。
+\end{itemize}
